@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "my-plugins",
+  "description": "我收集的 Claude Code 插件（已复制到本仓库）",
+  "owner": { "name": "my-plugins" },
+  "plugins": [
+    {
+      "name": "ponytail",
+      "source": "./plugins/ponytail",
+      "description": "Lazy senior dev mode（复制自 github.com/DietrichGebert/ponytail，MIT）",
+      "version": "5.3.3"
+    },
+    {
+      "name": "agent-skills",
+      "source": "./plugins/agent-skills",
+      "description": "工程全流程技能集（复制自 github.com/addyosmani/agent-skills，MIT）",
+      "version": "0.6.18"
+    }
+  ]
+}
