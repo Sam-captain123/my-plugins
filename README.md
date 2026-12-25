@@ -11,6 +11,7 @@
 /plugin install rea@my-plugins
 /plugin install godot-agent-skills@my-plugins
 /plugin install gamedev-craft@my-plugins
+/plugin install game-studios@my-plugins
 ```
 
 ## 以后加新插件

@@ -33,6 +33,12 @@
       "source": "./plugins/gamedev-craft",
       "description": "游戏设计与打磨技能集，20 个（复制自 github.com/ndragun92/gamedev-craft，MIT；plugin.json 是自己补的）",
       "version": "2026.12.23"
+    },
+    {
+      "name": "game-studios",
+      "source": "./plugins/game-studios",
+      "description": "Claude Code Game Studios 开关，只在需要的游戏项目里开启（template 复制自 github.com/Donchitos/Claude-Code-Game-Studios，MIT；开关是自己写的）",
+      "version": "1.3.0"
     }
   ]
 }
