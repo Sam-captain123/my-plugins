@@ -12,6 +12,7 @@
 /plugin install godot-agent-skills@my-plugins
 /plugin install gamedev-craft@my-plugins
 /plugin install game-studios@my-plugins
+/plugin install game-design-playbook@my-plugins
 ```
 
 ## 以后加新插件

@@ -39,6 +39,12 @@
       "source": "./plugins/game-studios",
       "description": "Claude Code Game Studios 开关，只在需要的游戏项目里开启（template 复制自 github.com/Donchitos/Claude-Code-Game-Studios，MIT；开关是自己写的）",
       "version": "1.3.0"
+    },
+    {
+      "name": "game-design-playbook",
+      "source": "./plugins/game-design-playbook",
+      "description": "中文游戏设计决策手册（自己写的，提炼自 8 篇拆解报告和小红书博主「三顾」的公开视频，观点已改写）",
+      "version": "1.0.0"
     }
   ]
 }
