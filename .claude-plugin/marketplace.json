@@ -21,6 +21,18 @@
       "source": "./plugins/rea",
       "description": "Reverse engineer anything，逆向分析工具（复制自 npm 包 rea-agents，源码 github.com/morluto/rea，MIT）",
       "version": "7.2.0"
+    },
+    {
+      "name": "godot-agent-skills",
+      "source": "./plugins/godot-agent-skills",
+      "description": "Godot 4.8 技能集，23 个（复制自 github.com/EL4CTEO/godot-skills，MIT）",
+      "version": "2.0.0"
+    },
+    {
+      "name": "gamedev-craft",
+      "source": "./plugins/gamedev-craft",
+      "description": "游戏设计与打磨技能集，20 个（复制自 github.com/ndragun92/gamedev-craft，MIT；plugin.json 是自己补的）",
+      "version": "2026.12.23"
     }
   ]
 }

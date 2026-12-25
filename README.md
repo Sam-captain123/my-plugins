@@ -9,6 +9,8 @@
 /plugin install ponytail@my-plugins
 /plugin install agent-skills@my-plugins
 /plugin install rea@my-plugins
+/plugin install godot-agent-skills@my-plugins
+/plugin install gamedev-craft@my-plugins
 ```
 
 ## 以后加新插件

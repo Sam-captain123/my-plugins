@@ -1,0 +1,8 @@
+{
+  "name": "gamedev-craft",
+  "version": "2026.12.23",
+  "description": "Practical game design and polish skills: encounters, movement, feedback, loot, onboarding, playtesting, shipping.",
+  "author": { "name": "Nemanja Dragun" },
+  "repository": "https://github.com/ndragun92/gamedev-craft",
+  "license": "MIT"
+}
