@@ -1,0 +1,49 @@
+import { CallerAbort } from "../domain/analysisErrorCore.js";
+export class CommandCancellationScope {
+    host;
+    #controller = new AbortController();
+    #exitStatus;
+    #finished = false;
+    #closed = false;
+    constructor(host = process) {
+        this.host = host;
+        host.on("SIGINT", this.#interrupt);
+        host.on("SIGTERM", this.#terminate);
+    }
+    get signal() {
+        return this.#controller.signal;
+    }
+    get exitStatus() {
+        return this.#exitStatus;
+    }
+    #interrupt = () => this.#abort("SIGINT", 130);
+    #terminate = () => this.#abort("SIGTERM", 143);
+    #abort(signal, status) {
+        this.#exitStatus ??= status;
+        this.#controller.abort(CallerAbort.forProcessSignal(signal));
+        if (this.#finished)
+            this.finish();
+    }
+    finish() {
+        this.#finished = true;
+        if (this.#exitStatus !== undefined)
+            this.host.exitCode = this.#exitStatus;
+    }
+    close() {
+        if (this.#closed)
+            return;
+        this.#closed = true;
+        this.host.off("SIGINT", this.#interrupt);
+        this.host.off("SIGTERM", this.#terminate);
+        this.finish();
+    }
+}
+export const withCommandCancellation = async (operation, host = process) => {
+    const scope = new CommandCancellationScope(host);
+    try {
+        return await operation(scope.signal);
+    }
+    finally {
+        scope.close();
+    }
+};

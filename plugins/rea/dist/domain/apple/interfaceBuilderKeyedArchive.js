@@ -1,0 +1,534 @@
+import { plistUidValue } from "./plistUid.js";
+import { z } from "zod";
+import { jsonObjectSchema } from "../jsonValue.js";
+import { malformedInput } from "../parseFailure.js";
+import { setJsonProperty } from "../../kernel/setJsonProperty.js";
+const objectNode = z.strictObject({
+    id: z.string().min(1),
+    kind: z.enum([
+        "view_controller",
+        "view",
+        "control",
+        "constraint",
+        "layout_guide",
+        "resource",
+        "placeholder",
+        "external_object",
+        "other",
+    ]),
+    class_name: z.string().nullable(),
+    name: z.string().min(1),
+    attributes: jsonObjectSchema,
+});
+const connection = z.strictObject({
+    id: z.string().min(1),
+    kind: z.enum(["outlet", "action", "segue", "other"]),
+    source_id: z.string().min(1),
+    destination_id: z.string().nullable(),
+    label: z.string().nullable(),
+    attributes: jsonObjectSchema,
+});
+const APPKIT_SINGLE_OBJECT_ANNOTATION_CONNECTORS = new Set([
+    "NSIBHelpConnector",
+    "NSNibAXAttributeConnector",
+    "NSIBUserDefinedRuntimeAttributesConnector",
+]);
+export const isUIKitRuntimeConnectionClass = (className) => /^UIRuntime\w*Connection$/u.test(className);
+export const isInterfaceBuilderConnectionClass = (className) => isUIKitRuntimeConnectionClass(className) ||
+    (className.startsWith("NS") && className.endsWith("Connector"));
+export const isSourceLessAppKitAnnotationConnector = (className, values) => APPKIT_SINGLE_OBJECT_ANNOTATION_CONNECTORS.has(className) &&
+    !Object.hasOwn(values, "NSSource");
+export const interfaceBuilderConnectionFieldNames = (className) => isUIKitRuntimeConnectionClass(className)
+    ? { source: "UISource", destination: "UIDestination", label: "UILabel" }
+    : { source: "NSSource", destination: "NSDestination", label: "NSLabel" };
+export const interfaceBuilderRuntimeClassName = (archivedClass, authoredName) => {
+    switch (archivedClass) {
+        case "NSClassSwapper":
+        case "NSCustomObject":
+        case "NSCustomResource":
+            return authoredName("NSClassName") ?? archivedClass;
+        case "UIClassSwapper":
+            return authoredName("UIClassName") ?? archivedClass;
+        default:
+            return archivedClass;
+    }
+};
+export const requireInterfaceBuilderArchive = (value) => {
+    const root = record(value);
+    if (root.$archiver === "NSKeyedArchiver" && Array.isArray(root.$objects))
+        return;
+    if (["objects", "connections", "hierarchy", "classes"].some((facet) => Object.hasOwn(root, `com.apple.ibtool.document.${facet}`)))
+        return;
+    throw malformedInput("interface-builder-archive", "Property list is not a recognized Interface Builder archive");
+};
+export const parseInterfaceBuilderRecords = (value) => {
+    requireInterfaceBuilderArchive(value);
+    const root = record(value);
+    const keyed = parseKeyedArchive(root);
+    if (keyed !== null)
+        return keyed;
+    const objectsRaw = record(root["com.apple.ibtool.document.objects"]);
+    const connectionsRaw = record(root["com.apple.ibtool.document.connections"]);
+    const hierarchyRaw = root["com.apple.ibtool.document.hierarchy"];
+    const classesRaw = record(root["com.apple.ibtool.document.classes"]);
+    const objects = [];
+    const connections = [];
+    let omittedConnections = 0;
+    const objectEntries = Object.entries(objectsRaw);
+    for (const [id, raw] of objectEntries.slice(0, 20_000)) {
+        const attributes = record(raw);
+        const className = firstString(attributes["customClass"], attributes["class"], attributes["isa"]);
+        const label = firstString(attributes["label"], attributes["title"], attributes["name"], className);
+        const carried = new Set();
+        if (attributes["customClass"] === className)
+            carried.add("customClass");
+        if (attributes["label"] === label)
+            carried.add("label");
+        if (attributes["objectID"] === id)
+            carried.add("objectID");
+        const name = label ?? id;
+        const nodeAttributes = jsonSafeRecord(attributes, carried);
+        const node = {
+            id,
+            kind: classifyObject(className),
+            class_name: className,
+            name,
+            attributes: nodeAttributes,
+        };
+        objects.push(id.length === 0 || name.length === 0 ? objectNode.parse(node) : node);
+    }
+    for (const [sourceId, rawConnections] of Object.entries(connectionsRaw)) {
+        if (!Array.isArray(rawConnections))
+            continue;
+        for (const [index, raw] of rawConnections.entries()) {
+            if (connections.length >= 40_000) {
+                omittedConnections += rawConnections.length - index;
+                break;
+            }
+            const item = record(raw);
+            const type = firstString(item.type, item.connectionType) ?? "unknown";
+            const destination = firstString(item["destination-id"], item.destinationId);
+            const label = firstString(item.label, item.selector, item.identifier);
+            const conn = {
+                id: `${sourceId}:connection:${index}`,
+                kind: classifyConnection(type),
+                source_id: sourceId,
+                destination_id: destination,
+                label,
+                attributes: jsonSafeRecord(item),
+            };
+            connections.push(sourceId.length === 0 ? connection.parse(conn) : conn);
+        }
+    }
+    return {
+        objects,
+        connections,
+        hierarchy: Array.isArray(hierarchyRaw) ? hierarchyRaw : [],
+        classes: classesRaw,
+        objectCount: objectEntries.length,
+        omittedObjects: Math.max(0, objectEntries.length - 20_000),
+        omittedConnections,
+        unresolvedConnections: 0,
+        omittedHierarchyReferences: 0,
+    };
+};
+const archiveUid = (value) => {
+    const uid = plistUidValue(value);
+    return uid !== undefined && Number.isInteger(uid) ? uid : undefined;
+};
+const HIERARCHY_KEY = /(?:subviews|contentview|childviewcontrollers|children|views)$/iu;
+const keyedArchiveTable = (objectTable) => {
+    const classFactsByUid = new Map();
+    const parseClassFacts = (value) => {
+        const descriptor = record(value);
+        const rawSuperclasses = Array.isArray(descriptor.$classes)
+            ? descriptor.$classes
+            : [];
+        if (!Object.hasOwn(descriptor, "$classname") &&
+            rawSuperclasses.length === 0)
+            return null;
+        return {
+            name: firstString(descriptor.$classname),
+            rawSuperclasses,
+            superclasses: rawSuperclasses.filter((name) => typeof name === "string"),
+        };
+    };
+    const classFactsForUid = (uid) => {
+        const cached = classFactsByUid.get(uid);
+        if (cached !== undefined)
+            return cached;
+        if (!Number.isInteger(uid) || uid < 0 || uid >= objectTable.length)
+            return null;
+        const facts = parseClassFacts(objectTable[uid]);
+        if (facts !== null)
+            classFactsByUid.set(uid, facts);
+        return facts;
+    };
+    const classFactsOfReference = (reference) => {
+        const uid = archiveUid(reference);
+        return uid === undefined
+            ? parseClassFacts(reference)
+            : classFactsForUid(uid);
+    };
+    const classFactsOfObject = (value) => classFactsOfReference(record(value).$class);
+    const classNameOf = (value) => classFactsOfObject(value)?.name ?? null;
+    const archivedString = (target) => {
+        if (typeof target === "string")
+            return target;
+        const text = record(target)["NS.string"];
+        return typeof text === "string" &&
+            /^NS(?:Mutable)?String$/u.test(classNameOf(target) ?? "")
+            ? text
+            : undefined;
+    };
+    const objectReference = (...values) => {
+        for (const value of values) {
+            const uid = archiveUid(value);
+            if (uid !== undefined &&
+                uid !== 0 &&
+                Object.hasOwn(record(objectTable[uid]), "$class"))
+                return String(uid);
+        }
+        return null;
+    };
+    const reference = (uid) => {
+        const target = uid === 0 ? null : objectTable[uid];
+        if (target === undefined || target === null)
+            return null;
+        if (typeof target !== "object")
+            return target;
+        const string = archivedString(target);
+        if (string !== undefined)
+            return string;
+        return {
+            archiveUID: uid,
+            className: classNameOf(target),
+        };
+    };
+    const resolve = (value) => {
+        const uid = archiveUid(value);
+        if (uid !== undefined)
+            return reference(uid);
+        if (Array.isArray(value))
+            return value.map(resolve);
+        if (typeof value !== "object" || value === null)
+            return value;
+        return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
+            return key === "$class" ? [] : [[key, resolve(child)]];
+        }));
+    };
+    const hierarchy = (start) => {
+        let omittedReferences = 0;
+        const visited = new Set();
+        const root = [];
+        const pending = [
+            { value: start, output: root },
+        ];
+        while (pending.length > 0) {
+            const entry = pending.pop();
+            if (entry === undefined)
+                break;
+            const { value: reference, output } = entry;
+            const uid = archiveUid(reference);
+            if (uid === 0)
+                continue;
+            const value = uid === undefined ? reference : objectTable[uid];
+            if (uid !== undefined) {
+                if (value === undefined) {
+                    omittedReferences += 1;
+                    continue;
+                }
+                if (visited.has(uid))
+                    continue;
+                visited.add(uid);
+            }
+            if (value === null || typeof value !== "object")
+                continue;
+            let container = value;
+            if (uid !== undefined && !Array.isArray(value)) {
+                const item = record(value);
+                container = item;
+                if (archivedArrayClass(item.$class)) {
+                    const members = item["NS.objects"];
+                    if (!Array.isArray(members))
+                        continue;
+                    container = members;
+                }
+            }
+            if (Array.isArray(container)) {
+                for (let index = container.length - 1; index >= 0; index -= 1) {
+                    const child = container[index];
+                    if (child !== undefined)
+                        pending.push({ value: child, output });
+                }
+                continue;
+            }
+            let children = output;
+            if (uid === undefined) {
+                omittedReferences += 1;
+            }
+            else {
+                children = [];
+                output.push({ objectID: String(uid), children });
+            }
+            for (const [key, child] of Object.entries(container).reverse())
+                if (HIERARCHY_KEY.test(key))
+                    pending.push({ value: child, output: children });
+        }
+        return { items: root, omittedReferences };
+    };
+    const archivedArrayClass = (classReference) => {
+        const superclasses = classFactsOfReference(classReference)?.superclasses ?? [];
+        return (superclasses.includes("NSArray") ||
+            superclasses.includes("NSMutableArray"));
+    };
+    const classTable = () => Object.fromEntries(objectTable.flatMap((_, uid) => {
+        const facts = classFactsForUid(uid);
+        return facts === null || facts.name === null
+            ? []
+            : [[facts.name, { superclasses: facts.rawSuperclasses }]];
+    }));
+    return {
+        resolve,
+        hierarchy,
+        classFactsOfObject,
+        classTable,
+        objectReference,
+    };
+};
+const parseKeyedArchive = (root) => {
+    if (root.$archiver !== "NSKeyedArchiver" || !Array.isArray(root.$objects))
+        return null;
+    const objectTable = root.$objects;
+    const { resolve, hierarchy: toHierarchy, classFactsOfObject, classTable, objectReference, } = keyedArchiveTable(objectTable);
+    const objects = [];
+    const connections = [];
+    let objectCount = 0;
+    let omittedConnections = 0;
+    let unresolvedConnections = 0;
+    for (const [index, raw] of objectTable.entries()) {
+        if (index === 0)
+            continue;
+        const resolved = record(resolve(raw));
+        const classFacts = classFactsOfObject(raw);
+        const archivedClassName = classFacts?.name ?? null;
+        if (archivedClassName === null && !Object.hasOwn(record(raw), "$class"))
+            continue;
+        objectCount += 1;
+        const fields = { ...resolved };
+        const className = interfaceBuilderRuntimeClassName(archivedClassName, (field) => firstString(fields[field]));
+        if (className !== archivedClassName)
+            fields.interface_builder_archived_class_name = archivedClassName;
+        if (className === null)
+            fields.$class = record(raw).$class;
+        const objectId = String(index);
+        const kind = classifyObject(className, classFacts?.superclasses ?? []);
+        let safeAttributes;
+        const getSafeAttributes = () => {
+            safeAttributes ??= jsonSafeRecord(fields);
+            return safeAttributes;
+        };
+        if (objects.length < 20_000)
+            objects.push({
+                id: objectId,
+                kind,
+                class_name: className,
+                name: firstString(fields.label, fields.title, fields.identifier, fields.accessibilityLabel, className) ?? `object ${String(index)}`,
+                attributes: getSafeAttributes(),
+            });
+        if (className !== null &&
+            (isInterfaceBuilderConnectionClass(className) ||
+                (classFacts?.superclasses.includes("NSNibConnector") ?? false))) {
+            const controlAction = /ControlConnector/iu.test(className);
+            const uiKit = isUIKitRuntimeConnectionClass(className);
+            const connectionFields = interfaceBuilderConnectionFieldNames(className);
+            if (isSourceLessAppKitAnnotationConnector(className, fields))
+                continue;
+            const rawFields = record(raw);
+            const source = uiKit
+                ? objectReference(rawFields[connectionFields.source])
+                : objectReference(controlAction ? rawFields.destination : rawFields.source, rawFields[connectionFields.source], controlAction ? rawFields.to : rawFields.from, controlAction ? rawFields.target : rawFields.owner);
+            if (source === null) {
+                unresolvedConnections += 1;
+                continue;
+            }
+            const kind = controlAction ? "action" : classifyConnection(className);
+            if (connections.length < 40_000) {
+                const parsedConnection = {
+                    id: `archive:${objectId}`,
+                    kind,
+                    source_id: source,
+                    destination_id: uiKit
+                        ? objectReference(rawFields[connectionFields.destination])
+                        : objectReference(controlAction ? rawFields.source : rawFields.destination, rawFields[connectionFields.destination], controlAction ? rawFields.from : rawFields.to, controlAction ? rawFields.owner : rawFields.target),
+                    label: uiKit
+                        ? firstString(fields[connectionFields.label])
+                        : firstString(fields.label, fields[connectionFields.label], fields.selector, fields.identifier, fields.action),
+                    attributes: getSafeAttributes(),
+                };
+                connections.push(source.length === 0
+                    ? connection.parse(parsedConnection)
+                    : parsedConnection);
+            }
+            else
+                omittedConnections += 1;
+        }
+    }
+    const top = record(root.$top);
+    // UIKit names its top-level collection explicitly. A present but undecoded
+    // named root must not be replaced by an unrelated generic root alias.
+    const hierarchy = toHierarchy(Object.hasOwn(top, "UINibTopLevelObjectsKey")
+        ? top.UINibTopLevelObjectsKey
+        : top.root);
+    const classes = classTable();
+    return {
+        objects,
+        connections,
+        hierarchy: hierarchy.items,
+        classes,
+        objectCount,
+        omittedObjects: Math.max(0, objectCount - 20_000),
+        omittedConnections,
+        unresolvedConnections,
+        omittedHierarchyReferences: hierarchy.omittedReferences,
+    };
+};
+export const record = (value) => value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    (Object.getPrototypeOf(value) === Object.prototype ||
+        Object.getPrototypeOf(value) === null)
+    ? value
+    : {};
+export const firstString = (...values) => {
+    for (const value of values)
+        if (typeof value === "string" && value.length > 0)
+            return value;
+    return null;
+};
+const archivedKindBases = [
+    [
+        "view_controller",
+        ["UIViewController", "NSViewController", "NSWindowController"],
+    ],
+    ["control", ["UIControl", "NSControl"]],
+    ["view", ["UIView", "NSView", "UIWindow", "NSWindow"]],
+];
+const classifyObject = (className, classChain = []) => {
+    if (isInterfaceBuilderConnectionClass(className ?? "") ||
+        classChain.includes("NSNibConnector"))
+        return "other";
+    for (const [kind, bases] of archivedKindBases)
+        if (bases.some((base) => classChain.includes(base)))
+            return kind;
+    const value = className?.toLowerCase() ?? "";
+    if (value.includes("constraint"))
+        return "constraint";
+    if (value.includes("layoutguide"))
+        return "layout_guide";
+    if (value.includes("placeholder") ||
+        value.includes("firstresponder") ||
+        value === "uiproxyobject")
+        return "placeholder";
+    if (value.includes("external"))
+        return "external_object";
+    if (value.includes("viewcontroller") || value.includes("windowcontroller"))
+        return "view_controller";
+    if (value.includes("button") ||
+        value.includes("control") ||
+        value.includes("textfield") ||
+        value.includes("slider") ||
+        value.includes("menuitem") ||
+        value.includes("colorwell"))
+        return "control";
+    if (value.includes("view") ||
+        value.includes("window") ||
+        value.includes("cell"))
+        return "view";
+    if (value.includes("image") ||
+        value.includes("color") ||
+        value.includes("font"))
+        return "resource";
+    return "other";
+};
+const classifyConnection = (type) => {
+    const value = type.toLowerCase();
+    if (value.includes("outlet"))
+        return "outlet";
+    if (value.includes("action") || value.includes("eventconnection"))
+        return "action";
+    if (value.includes("segue"))
+        return "segue";
+    return "other";
+};
+const OMIT_JSON_VALUE = Symbol("omit-json-value");
+const UNSERIALIZABLE_JSON_VALUE = Symbol("unserializable-json-value");
+const sanitizeJsonValue = (item, seen) => {
+    let current = item;
+    if (current !== null &&
+        (typeof current === "object" || typeof current === "function")) {
+        const toJson = current.toJSON;
+        if (typeof toJson === "function")
+            current = toJson.call(current);
+    }
+    if (current === null)
+        return null;
+    const kind = typeof current;
+    if (kind === "string" || kind === "boolean")
+        return current;
+    if (kind === "number")
+        return Number.isFinite(current) ? current : null;
+    if (kind === "undefined" || kind === "function" || kind === "symbol")
+        return OMIT_JSON_VALUE;
+    if (kind === "bigint")
+        return UNSERIALIZABLE_JSON_VALUE;
+    const obj = current;
+    if (seen.has(obj))
+        return UNSERIALIZABLE_JSON_VALUE;
+    seen.add(obj);
+    try {
+        if (Array.isArray(obj)) {
+            const out = new Array(obj.length);
+            for (let index = 0; index < obj.length; index += 1) {
+                const sanitized = sanitizeJsonValue(obj[index], seen);
+                if (sanitized === UNSERIALIZABLE_JSON_VALUE)
+                    return UNSERIALIZABLE_JSON_VALUE;
+                out[index] = sanitized === OMIT_JSON_VALUE ? null : sanitized;
+            }
+            return out;
+        }
+        const out = {};
+        for (const [key, entry] of Object.entries(obj)) {
+            const sanitized = sanitizeJsonValue(entry, seen);
+            if (sanitized === UNSERIALIZABLE_JSON_VALUE)
+                return UNSERIALIZABLE_JSON_VALUE;
+            if (sanitized === OMIT_JSON_VALUE)
+                continue;
+            setJsonProperty(out, key, sanitized);
+        }
+        return out;
+    }
+    finally {
+        seen.delete(obj);
+    }
+};
+const jsonSafeRecord = (value, omitKeys) => {
+    const out = {};
+    const seen = new Set();
+    for (const [key, item] of Object.entries(value)) {
+        if (omitKeys?.has(key) === true)
+            continue;
+        try {
+            const sanitized = sanitizeJsonValue(item, seen);
+            if (sanitized === OMIT_JSON_VALUE ||
+                sanitized === UNSERIALIZABLE_JSON_VALUE)
+                continue;
+            setJsonProperty(out, key, sanitized);
+        }
+        catch (cause) {
+            void cause;
+            seen.clear();
+        }
+    }
+    return out;
+};

@@ -1,0 +1,35 @@
+import { inferredWorkflowObservation } from "./InferredWorkflowObservation.js";
+import { unknownTarget } from "../domain/targetIdentity.js";
+import { createEvidence } from "../domain/evidence.js";
+import { ok } from "../domain/result.js";
+import { JAVASCRIPT_APPLICATION_WORKFLOW_PROVIDER } from "../domain/investigationProviders.js";
+import { deriveReconstructionObligationCandidates } from "./ReconstructionObligationCandidates.js";
+import { evaluateReconstructionObligationLedger } from "./ReconstructionObligationLedgerEvaluation.js";
+import { resolveReconstructionObligationLedgerRequest, } from "./ReconstructionObligationLedgerRequest.js";
+const OPERATION = "build_reconstruction_obligation_ledger";
+export const buildReconstructionObligationLedgerEvidence = (input) => {
+    const request = resolveReconstructionObligationLedgerRequest(input);
+    if (!request.ok)
+        return request;
+    return ok(buildResolvedReconstructionObligationLedgerEvidence(request.value));
+};
+export const buildResolvedReconstructionObligationLedgerEvidence = (request) => {
+    const generated = deriveReconstructionObligationCandidates(request);
+    const ledger = evaluateReconstructionObligationLedger({
+        candidates: generated.candidates,
+        sources: request.sources,
+        manifest: request.manifest,
+        generationLimitations: generated.limitations,
+    });
+    return createEvidence(unknownTarget("derived-from-linked-evidence"), JAVASCRIPT_APPLICATION_WORKFLOW_PROVIDER, {
+        predicateType: "rea.reconstruction-obligation-ledger",
+        operation: OPERATION,
+        parameters: {
+            ledger_id: ledger.ledger_id,
+            closure_digest: ledger.closure_digest,
+        },
+        ...inferredWorkflowObservation(ledger),
+        rawResult: null,
+        environment: null,
+    });
+};

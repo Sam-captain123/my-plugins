@@ -1,0 +1,456 @@
+import * as t from "@babel/types";
+import { ambientPathMayHaveChanged } from "./javascriptSemanticEffectLog.js";
+import { javascriptBootstrapAt, runsAtBootstrapStartup, } from "./javascriptBootstrap.js";
+import { javascriptBundlerFactoryRoles } from "./javascriptBundlerFactoryRoles.js";
+import { proveJavaScriptBootstrapIntegrity } from "./javascriptBootstrapIntegrity.js";
+import { semanticMemberChain, semanticStaticPropertyKey, readExactJavaScriptLiteral, unwrapJavaScriptExpression, } from "./javascriptAstValues.js";
+import { collectJavaScriptIdentityWritesSteps } from "./javascriptElectronMemberWrites.js";
+import { semanticBindingAtRead } from "./javascriptSemanticMutationInitializers.js";
+import { isUnmodifiedGlobalReference } from "./javascriptSemanticGlobalReference.js";
+import { createSemanticModuleInterop } from "./javascriptModuleInterop.js";
+import { semanticRequireOriginCandidate } from "./javascriptSemanticRequireOrigin.js";
+import { identifierBindingId, resolveSemanticBindingState, semanticResolutionBlocked, } from "./javascriptSemanticState.js";
+import { argumentValue, moduleFactory, modulePropertyName, } from "./javascriptStaticAnalysisHelpers.js";
+import { completeSemanticSteps, traverseJavaScriptValueAst, } from "./javascriptSemanticTraversal.js";
+import { semanticConsumerMemo } from "./javascriptSemanticConsumer.js";
+/** A standalone Webpack bootstrap uses the module, exports, loader convention. */
+const BOOTSTRAP_RUNTIME = "webpack-bootstrap";
+const proofs = semanticConsumerMemo();
+/**
+ * Recover a literal require reached through a proven Webpack bootstrap.
+ *
+ * Webpack emits externals as `{45840: e => { e.exports = require("electron") }}`
+ * and consumers call the runtime loader, `n(45840)`, instead of `require`. The
+ * origin is accepted only when the loader binding is the bootstrap's own loader
+ * or a factory parameter that the bootstrap proves it passes the loader as, and
+ * the keyed factory consists solely of that re-export.
+ */
+export const semanticBundledRequireOrigin = (node, state) => {
+    const result = semanticBundledRequireOriginCandidate(node, state);
+    return result?.origin.loaderAuthority === "candidate" ? undefined : result;
+};
+/** Retain conditional externals without treating the bootstrap as host proof. */
+export const semanticBundledRequireOriginCandidate = (node, state) => {
+    const chain = semanticMemberChain(node);
+    const current = chain?.root;
+    if (chain?.members.length === 0 &&
+        t.isCallExpression(current) &&
+        t.isMemberExpression(current.callee) &&
+        semanticStaticPropertyKey(current.callee.property, current.callee.computed) === "n" &&
+        t.isIdentifier(current.callee.object) &&
+        current.arguments.length === 1) {
+        // Webpack's `n.n(module)` returns its default-export getter. For a
+        // CommonJS external, invoking that getter yields the exact exports object;
+        // bind its identity to the proven registry result while retaining the
+        // nested loader call as the source of provenance.
+        const nested = semanticBundledRequireOriginCandidate(current.arguments[0], state);
+        const loaderBinding = resolveSemanticBindingState(state, current.callee.object, current.callee.object.name);
+        const proof = nested === undefined || loaderBinding === undefined
+            ? undefined
+            : bootstrapProofForLoaderCall(nested.call, loaderBinding.bindingId, state);
+        const nestedCallee = nested?.call.callee;
+        const loaderBindingId = loaderBinding?.bindingId;
+        if (nested !== undefined &&
+            nested.origin.importedPath.length === 0 &&
+            t.isIdentifier(nestedCallee) &&
+            loaderBindingId !== undefined &&
+            loaderBindingId === identifierBindingId(state, nestedCallee) &&
+            proof?.loaderBindingIds.has(loaderBindingId) === true &&
+            proof.interopGetterBindingIds.has(loaderBindingId))
+            return nested;
+    }
+    if (chain === undefined ||
+        !t.isCallExpression(current) ||
+        !t.isIdentifier(current.callee) ||
+        current.arguments.length !== 1)
+        return undefined;
+    const key = argumentValue(current.arguments[0]);
+    if (key === undefined)
+        return undefined;
+    const loader = current.callee;
+    if (semanticResolutionBlocked(state, loader, loader.name))
+        return undefined;
+    const binding = resolveSemanticBindingState(state, loader, loader.name);
+    if (binding === undefined ||
+        binding.definitions.length !== 1 ||
+        binding.definitions[0]?.kind === "assignment")
+        return undefined;
+    for (let ancestor = state.parentsByNode.get(current); ancestor !== undefined; ancestor = state.parentsByNode.get(ancestor)) {
+        if (!t.isCallExpression(ancestor))
+            continue;
+        const proof = bootstrapExternals(ancestor, state);
+        if (proof === null || !proof.loaderBindingIds.has(binding.bindingId))
+            continue;
+        const origin = proof.externals.get(key);
+        return origin !== null && origin !== undefined
+            ? {
+                origin: {
+                    ...origin,
+                    importedPath: chain.members,
+                    resolutionMode: "require",
+                },
+                call: current,
+            }
+            : undefined;
+    }
+    return undefined;
+};
+/**
+ * Loader bindings whose `d(exports, definitions)` is the bootstrap's own
+ * Webpack export-getter helper. Each definition then installs one live getter
+ * unless exports already owns that key.
+ */
+export const semanticWebpackExportGetterLoaders = (call, state) => bootstrapExternals(call, state)?.exportGetterBindingIds ?? new Set();
+/**
+ * Collect the writes that may select the loader's n, d, o, x and O members.
+ * The shared identity-write owner covers assignment, delete, destructuring,
+ * and Object/Reflect mutators; any write that may select a member counts.
+ */
+export const webpackLoaderMemberWrites = (loaderBindingIds, state) => {
+    const writes = new Map(["n", "d", "o", "x", "O"].map((member) => [member, new Set()]));
+    const interop = createSemanticModuleInterop(state);
+    const excludesLoader = (node) => interop.isFreshObject(node) || readExactJavaScriptLiteral(node).found;
+    const loaderMayOwnReference = (root) => {
+        const first = unwrapJavaScriptExpression(root).node;
+        if (!t.isIdentifier(first))
+            return !excludesLoader(first);
+        // Only proven separate values are terminals. An unsupported expression
+        // might return the loader, so preserve that uncertainty instead of dropping it.
+        const pending = [first];
+        const seen = new Set();
+        while (pending.length > 0) {
+            const node = pending.pop();
+            if (node === undefined || seen.has(node))
+                continue;
+            seen.add(node);
+            if (seen.size > state.precision.alias_selections) {
+                state.observations.valueResourceLimits.add("alias-selections");
+                return true;
+            }
+            const binding = resolveSemanticBindingState(state, node, node.name);
+            if (binding === undefined)
+                return true;
+            if (loaderBindingIds.has(binding.bindingId))
+                return true;
+            const selected = semanticBindingAtRead(binding, node, state).binding;
+            for (const initializers of [
+                selected.initializers,
+                selected.referenceInitializers,
+            ])
+                for (const source of initializers) {
+                    // A fresh container does not establish the selected property's value.
+                    if (source.projection.length !== 0)
+                        return true;
+                    const next = unwrapJavaScriptExpression(source.node).node;
+                    if (t.isIdentifier(next))
+                        pending.push(next);
+                    else if (!excludesLoader(next))
+                        return true;
+                }
+        }
+        return false;
+    };
+    completeSemanticSteps(collectJavaScriptIdentityWritesSteps(state.program, state.erasedSyntaxNodes, (root, kind) => {
+        return kind === "member" && loaderMayOwnReference(root)
+            ? [["loader"]]
+            : [];
+    }, interop.intrinsicInvocation, interop.staticString, interop.isFreshObject, (node, path) => {
+        for (const [member, selected] of writes)
+            if (path.length < 2 || path[1] === member || path[1] === null)
+                selected.add(node);
+    }));
+    return writes;
+};
+/** Prove the source-local n.n, d and o helpers and reject visible replacements. */
+const canonicalWebpackRuntimeHelpers = (loaderBindingIds, bootstrapBody, state) => {
+    const writes = webpackLoaderMemberWrites(loaderBindingIds, state);
+    const installed = (helper, canonical) => {
+        const [write, ...others] = writes.get(helper) ?? [];
+        return (others.length === 0 &&
+            t.isAssignmentExpression(write) &&
+            isInstalledBeforeEntryDispatch(write, bootstrapBody, { bindingIds: loaderBindingIds, selectingWrites: () => writes }, state) &&
+            canonical(write));
+    };
+    const proven = (holds) => holds ? loaderBindingIds : new Set();
+    return {
+        interopGetterBindingIds: proven(installed("n", (write) => isCanonicalGetter(write, state))),
+        exportGetterBindingIds: proven(installed("d", (write) => isCanonicalExportGetters(write, loaderBindingIds, state)) && installed("o", (write) => isCanonicalOwnPropertyCheck(write, state))),
+    };
+};
+/** A two-parameter helper assigned by `=`: its parameter bindings and sole statement. */
+const helperFunction = (write, state) => {
+    const fn = write.right;
+    if (write.operator !== "=" ||
+        !(t.isArrowFunctionExpression(fn) || t.isFunctionExpression(fn)) ||
+        fn.async ||
+        fn.generator ||
+        fn.params.length !== 2)
+        return undefined;
+    const parameters = fn.params.flatMap((node) => bindingIdOf(node, state) ?? []);
+    return parameters.length === 2 && parameters[0] !== parameters[1]
+        ? { parameters, body: soleStatement(fn.body) }
+        : undefined;
+};
+const bindingIdOf = (node, state) => t.isIdentifier(node)
+    ? resolveSemanticBindingState(state, node, node.name)?.bindingId
+    : undefined;
+/** Braces around one statement do not add operations. */
+const soleStatement = (node) => {
+    let current = node;
+    while (t.isBlockStatement(current))
+        current = current.body.length === 1 ? current.body[0] : undefined;
+    return current;
+};
+/** A call whose arguments are exactly these bindings; `null` admits any argument. */
+const callsWith = (node, state, ...bindingIds) => t.isCallExpression(node) &&
+    node.arguments.length === bindingIds.length &&
+    bindingIds.every((id, index) => id === null || sameBinding(node.arguments[index], id, state));
+/**
+ * Webpack's `d(exports, definition)` defines one enumerable getter per own
+ * definition key that exports does not own yet:
+ * `for (var key in definition) if (o(definition, key) && !o(exports, key))
+ * Object.defineProperty(exports, key, {enumerable: true, get: definition[key]})`.
+ * Minifiers emit the same operation as one `&&` expression statement.
+ */
+const isCanonicalExportGetters = (write, loaderBindingIds, state) => {
+    const helper = helperFunction(write, state);
+    const [exportsId, definitionId] = helper?.parameters ?? [];
+    const loop = helper?.body;
+    if (exportsId === undefined ||
+        definitionId === undefined ||
+        !t.isForInStatement(loop) ||
+        !sameBinding(loop.right, definitionId, state) ||
+        !t.isVariableDeclaration(loop.left) ||
+        loop.left.declarations.length !== 1 ||
+        loop.left.declarations[0]?.init != null)
+        return false;
+    const keyId = bindingIdOf(loop.left.declarations[0]?.id, state);
+    if (keyId === undefined || keyId === exportsId || keyId === definitionId)
+        return false;
+    const ownProperty = (node, objectId) => callsWith(node, state, objectId, keyId) &&
+        t.isMemberExpression(node.callee) &&
+        semanticStaticPropertyKey(node.callee.property, node.callee.computed) ===
+            "o" &&
+        loaderBindingIds.has(bindingIdOf(node.callee.object, state) ?? "");
+    const statement = soleStatement(loop.body);
+    let test;
+    let define;
+    if (t.isIfStatement(statement) && statement.alternate == null) {
+        const consequent = soleStatement(statement.consequent);
+        test = statement.test;
+        if (t.isExpressionStatement(consequent))
+            define = consequent.expression;
+    }
+    else if (t.isExpressionStatement(statement) &&
+        t.isLogicalExpression(statement.expression, { operator: "&&" })) {
+        test = statement.expression.left;
+        define = statement.expression.right;
+    }
+    if (!t.isLogicalExpression(test, { operator: "&&" }) ||
+        !ownProperty(test.left, definitionId) ||
+        !t.isUnaryExpression(test.right, { operator: "!" }) ||
+        !ownProperty(test.right.argument, exportsId) ||
+        !callsWith(define, state, exportsId, keyId, null) ||
+        !isUnmodifiedGlobalReference(define.callee, state, [
+            "Object",
+            "defineProperty",
+        ]))
+        return false;
+    // Webpack emits exactly `{ enumerable: true, get: definition[key] }`.
+    const descriptor = define.arguments[2];
+    const [enumerable, getter, ...others] = t.isObjectExpression(descriptor)
+        ? descriptor.properties
+        : [];
+    return (others.length === 0 &&
+        t.isObjectProperty(enumerable, { computed: false }) &&
+        t.isIdentifier(enumerable.key, { name: "enumerable" }) &&
+        (t.isBooleanLiteral(enumerable.value, { value: true }) ||
+            (t.isUnaryExpression(enumerable.value, { operator: "!" }) &&
+                t.isNumericLiteral(enumerable.value.argument, { value: 0 }))) &&
+        t.isObjectProperty(getter, { computed: false }) &&
+        t.isIdentifier(getter.key, { name: "get" }) &&
+        t.isMemberExpression(getter.value, { computed: true }) &&
+        sameBinding(getter.value.object, definitionId, state) &&
+        sameBinding(getter.value.property, keyId, state));
+};
+/**
+ * Webpack's `o(object, key)`: `Object.prototype.hasOwnProperty.call(object, key)`.
+ * The invoked `call` is hasOwnProperty's own property or the inherited
+ * `Function.prototype.call`; a visible write to either replaces the check.
+ */
+const isCanonicalOwnPropertyCheck = (write, state) => {
+    const helper = helperFunction(write, state);
+    const body = helper?.body;
+    const call = t.isReturnStatement(body) ? body.argument : body;
+    return (helper !== undefined &&
+        callsWith(call, state, ...helper.parameters) &&
+        isUnmodifiedGlobalReference(call.callee, state, [
+            "Object",
+            "prototype",
+            "hasOwnProperty",
+            "call",
+        ]) &&
+        !ambientPathMayHaveChanged(state, [
+            "global",
+            "Function",
+            "prototype",
+            "call",
+        ]));
+};
+const isCanonicalGetter = (write, state) => {
+    if (!t.isArrowFunctionExpression(write.right) ||
+        write.right.params.length !== 1 ||
+        !t.isIdentifier(write.right.params[0]))
+        return false;
+    const parameter = write.right.params[0];
+    const parameterBinding = resolveSemanticBindingState(state, parameter, parameter.name);
+    const body = write.right.body;
+    if (parameterBinding === undefined || !t.isConditionalExpression(body))
+        return false;
+    const { bindingId } = parameterBinding;
+    const { test, consequent, alternate } = body;
+    return (t.isLogicalExpression(test, { operator: "&&" }) &&
+        sameBinding(test.left, bindingId, state) &&
+        t.isMemberExpression(test.right) &&
+        semanticStaticPropertyKey(test.right.property, test.right.computed) ===
+            "__esModule" &&
+        sameBinding(test.right.object, bindingId, state) &&
+        isParameterlessArrow(consequent) &&
+        t.isMemberExpression(consequent.body) &&
+        semanticStaticPropertyKey(consequent.body.property, consequent.body.computed) === "default" &&
+        sameBinding(consequent.body.object, bindingId, state) &&
+        isParameterlessArrow(alternate) &&
+        sameBinding(alternate.body, bindingId, state));
+};
+const isInstalledBeforeEntryDispatch = (write, body, loader, state) => {
+    const statement = state.parentsByNode.get(write);
+    if (!t.isExpressionStatement(statement))
+        return false;
+    const writeIndex = body.body.indexOf(statement);
+    if (writeIndex < 0)
+        return false;
+    let entryIndex = -1;
+    for (let index = 0; index < body.body.length; index += 1) {
+        const topLevel = body.body[index];
+        if (topLevel === undefined)
+            continue;
+        traverseJavaScriptValueAst(topLevel, state.erasedSyntaxNodes, {
+            enter: (node, _parent, ancestors) => {
+                if (entryIndex < 0 &&
+                    t.isCallExpression(node) &&
+                    t.isIdentifier(node.callee) &&
+                    runsAtBootstrapStartup(ancestors(), loader, state) &&
+                    loader.bindingIds.has(identifierBindingId(state, node.callee) ?? ""))
+                    entryIndex = index;
+            },
+        });
+        if (entryIndex >= 0)
+            break;
+    }
+    return entryIndex > writeIndex;
+};
+const bootstrapProofForLoaderCall = (call, loaderBindingId, state) => {
+    for (let ancestor = state.parentsByNode.get(call); ancestor !== undefined; ancestor = state.parentsByNode.get(ancestor)) {
+        if (!t.isCallExpression(ancestor))
+            continue;
+        const proof = bootstrapExternals(ancestor, state);
+        if (proof?.loaderBindingIds.has(loaderBindingId))
+            return proof;
+    }
+    return undefined;
+};
+const sameBinding = (node, bindingId, state) => t.isIdentifier(node) && identifierBindingId(state, node) === bindingId;
+const isParameterlessArrow = (node) => t.isArrowFunctionExpression(node) && node.params.length === 0;
+const bootstrapExternals = (call, state) => {
+    let byCall = proofs.get(state);
+    if (byCall === undefined) {
+        byCall = new WeakMap();
+        proofs.set(state, byCall);
+    }
+    const cached = byCall.get(call);
+    if (cached !== undefined)
+        return cached;
+    const proof = proveBootstrapExternals(call, state);
+    byCall.set(call, proof);
+    return proof;
+};
+const proveBootstrapExternals = (call, state) => {
+    const bootstrap = javascriptBootstrapAt(call, state);
+    // A replaced loader no longer dispatches the declared table.
+    if (bootstrap === undefined ||
+        !singleDefinition(state, bootstrap.loaderBindingId, "function"))
+        return null;
+    const loaderBindingIds = new Set([bootstrap.loaderBindingId]);
+    const factories = bootstrap.table.properties.flatMap((property) => {
+        const factory = moduleFactory(property);
+        return factory === undefined ? [] : [{ property, factory }];
+    });
+    for (const { factory } of factories) {
+        // The bootstrap proves `table[key](module, module.exports, loader)`.
+        const loaderParameter = javascriptBundlerFactoryRoles(factory, BOOTSTRAP_RUNTIME).loader;
+        const bindingId = loaderParameter === undefined
+            ? undefined
+            : identifierBindingId(state, loaderParameter);
+        if (bindingId !== undefined &&
+            singleDefinition(state, bindingId, "parameter"))
+            loaderBindingIds.add(bindingId);
+    }
+    const integrity = proveJavaScriptBootstrapIntegrity(call, bootstrap, loaderBindingIds, state);
+    if (integrity === undefined)
+        return null;
+    const externals = new Map();
+    for (const { property, factory } of factories) {
+        const key = modulePropertyName(property);
+        const specifier = integrity.replacedKeys.has(key)
+            ? undefined
+            : externalSpecifier(factory, state);
+        if (externals.has(key))
+            externals.set(key, null);
+        else
+            externals.set(key, specifier ?? null);
+    }
+    return {
+        loaderBindingIds,
+        ...canonicalWebpackRuntimeHelpers(loaderBindingIds, bootstrap.body, state),
+        externals,
+    };
+};
+/**
+ * Accept only `module.exports = require("specifier")` as the whole body of an
+ * ordinary factory; generator, async and accessor factories do not run it.
+ */
+const externalSpecifier = (factory, state) => {
+    const moduleParameter = javascriptBundlerFactoryRoles(factory, BOOTSTRAP_RUNTIME).module;
+    if (moduleParameter === undefined ||
+        factory.generator ||
+        factory.async ||
+        (t.isObjectMethod(factory) && factory.kind !== "method"))
+        return undefined;
+    let expression;
+    if (t.isBlockStatement(factory.body)) {
+        const [statement] = factory.body.body;
+        if (factory.body.body.length !== 1 || !t.isExpressionStatement(statement))
+            return undefined;
+        expression = statement.expression;
+    }
+    else
+        expression = factory.body;
+    if (!t.isAssignmentExpression(expression, { operator: "=" }) ||
+        !t.isMemberExpression(expression.left) ||
+        !t.isIdentifier(expression.left.object) ||
+        semanticStaticPropertyKey(expression.left.property, expression.left.computed) !== "exports")
+        return undefined;
+    const moduleBinding = resolveSemanticBindingState(state, moduleParameter, moduleParameter.name);
+    const target = resolveSemanticBindingState(state, expression.left.object, expression.left.object.name);
+    if (moduleBinding === undefined ||
+        target?.bindingId !== moduleBinding.bindingId)
+        return undefined;
+    const required = semanticRequireOriginCandidate(expression.right, state)?.origin;
+    return required !== undefined && required.importedPath.length === 0
+        ? required
+        : undefined;
+};
+const singleDefinition = (state, bindingId, kind) => {
+    const definitions = state.bindingsById.get(bindingId)?.definitions;
+    return definitions?.length === 1 && definitions[0]?.kind === kind;
+};

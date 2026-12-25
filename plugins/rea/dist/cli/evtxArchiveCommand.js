@@ -1,0 +1,26 @@
+import { EVTX_ARCHIVE_TOOL_CONTRACTS } from "../contracts/evtxArchiveToolContracts.js";
+import { EVTX_ARCHIVE_OPERATION as operation, EVTX_ARCHIVE_PROVIDER, } from "../domain/evtxArchive/evtxArchive.js";
+import { contractNamed, pathWithEvidence } from "./contractCliDescription.js";
+import { registerContractCommand } from "./contractCommand.js";
+import { deliverWithService, createArtifactInspectionService, } from "./contractCommandRunners.js";
+export const registerEvtxArchiveCommand = (cli, logger) => registerContractCommand(cli, logger, contractNamed(EVTX_ARCHIVE_TOOL_CONTRACTS, operation), {
+    description: "Inspect the records of a local Windows Event Log (.evtx) file offline",
+    ...pathWithEvidence,
+    viewDelivery: { invalidJson: "view must be valid JSON" },
+    fields: {
+        path: { description: "Local .evtx path" },
+        format: {
+            name: "evtxFormat",
+            description: "Input archive syntax: Windows Event Log (evtx)",
+        },
+    },
+}, deliverWithService(createEvtxArchiveService, EVTX_ARCHIVE_PROVIDER.id));
+const createEvtxArchiveService = () => createArtifactInspectionService(EVTX_ARCHIVE_PROVIDER, operation, async (input, resources, signal) => {
+    const { inspectEvtxArchiveEvidence } = await import("../application/evtxArchive/EvtxArchiveService.js");
+    const inspected = await inspectEvtxArchiveEvidence(input, resources, {
+        signal,
+    });
+    return inspected.ok
+        ? { ok: true, value: inspected.value.evidence }
+        : inspected;
+});

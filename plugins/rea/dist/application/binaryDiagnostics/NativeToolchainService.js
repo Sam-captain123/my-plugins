@@ -1,0 +1,33 @@
+import { BinaryDiagnosticService } from "./BinaryDiagnosticService.js";
+import { machoSelectionAnswersArchitecture, metadataReportSubjectFacts, } from "../../domain/apple/machoTargetSelection.js";
+import { identifyNativeToolchainInputSchema, nativeToolchainSchema, reportedToolchainVersionBytes, } from "../../domain/native/nativeToolchain.js";
+import { callerAnalysisParameters } from "../AnalysisInput.js";
+import * as inspection from "../ArtifactInspectionExecution.js";
+import { observedFileEvidence } from "../observedFileEvidence.js";
+import { artifactRangeLocation } from "./artifactRange.js";
+const OPERATION = "identify_native_toolchain";
+export class NativeToolchainService extends BinaryDiagnosticService {
+    inspect(rawInput, options) {
+        return inspection.executeArtifactInspection({
+            operation: OPERATION,
+            inputSchema: identifyNativeToolchainInputSchema,
+            outputSchema: nativeToolchainSchema,
+            provider: this.provider,
+            invalidOutputMessage: "Native toolchain provider returned malformed output or changed artifact identity.",
+            validateReport: inspection.reportAtPath(validReport),
+            buildEvidence: (value, identity, parameters) => observedFileEvidence(value, identity, OPERATION, callerAnalysisParameters(rawInput)(parameters), value.markers.flatMap((marker) => marker.locations.map((location) => artifactRangeLocation({
+                offset: location.offset,
+                bytes: Math.max(1, location.text.length),
+            }))), metadataReportSubjectFacts(value)),
+        }, rawInput, options);
+    }
+}
+const validReport = (report, input) => {
+    if (report.artifact.bytes > input.max_file_bytes)
+        return false;
+    if (report.coverage.examined_bytes > input.max_scan_bytes)
+        return false;
+    if (reportedToolchainVersionBytes(report.markers) > input.max_version_bytes)
+        return false;
+    return machoSelectionAnswersArchitecture(report.selected_slice, input.architecture);
+};

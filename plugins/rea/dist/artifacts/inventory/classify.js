@@ -1,0 +1,444 @@
+import { probeUefiFlashImage } from "../../uefi/UefiFormatProbe.js";
+import { createCachedPrefixReader, readFileHandleRange, } from "../../filesystem/readFileHandleRange.js";
+import { artifactOperationCause, ArtifactReaderFailure, openRootArtifact, releaseRootArtifact, abortIfNeeded, assertArtifactSelectedSource, malformedArtifact, } from "../../resources/index.js";
+import { nesContainerFormat } from "../../domain/inesContainer.js";
+import { resolveArtifactReaderLimits, } from "../../domain/artifactReaderLimits.js";
+import { locateEspFlashLayout, } from "../../domain/firmware/espFlashLocation.js";
+import { artifactNameForClassification } from "../../domain/artifactNameSelection.js";
+import { ArtifactEmbeddedFormatProbes, } from "../ArtifactEmbeddedFormatProbes.js";
+import { assertStableRegularFileIdentity, RegularFileChangedError, sameRegularFileState, } from "../../filesystem/RegularFile.js";
+import { decodeNodeSeaBlob } from "../nodeSea/NodeSeaBlob.js";
+import { locatesQualcommMbnHashSegment } from "../QualcommMbnLocation.js";
+import { readNodeSeaBlob } from "../nodeSea/NodeSeaLocation.js";
+import { classifyArtifactContent } from "./ArtifactGraphConstruction.js";
+import { MAX_PE_OPTIONAL_HEADER_BYTES, PE_RECORD_HEADER_BYTES, claimsExecutableHeader, } from "../../domain/binaryTarget.js";
+import { createArtifactClassificationProbe } from "../ArtifactClassificationProbe.js";
+import { hasZipSignature, hasTrailingZipArchive, zipRootPackageFormat, } from "../../domain/zipPackageFormat.js";
+import { artifactFormatDescriptor } from "../artifactFormats.js";
+import { admitEsp8266ImageHeader } from "../../domain/firmware/espImage.js";
+import { espImageReaderFailure } from "../EspImageArtifactReader.js";
+import { BinaryReader, hasXarMagic } from "../../domain/binaryContainer.js";
+import { classifyStableRootArtifactHandle, } from "../ArtifactHash.js";
+import { readFatSliceHeaders } from "../../domain/apple/machoContainer.js";
+import { hasDiskImageSignature } from "../../domain/apple/diskImageFormat.js";
+import { DFUSE_SUFFIX_BYTES, hasDfuSePrefix, } from "../../domain/firmware/dfuse.js";
+import { observeMzWindowsHeader, } from "../../domain/dosMz.js";
+import { ISO9660_DESCRIPTOR_OFFSET, ISO9660_RECOGNITION_BYTES, ISO9660_SIGNATURE_BYTES, } from "../../domain/iso9660/iso9660Structures.js";
+const asRootNativeFormat = (format) => format === "elf" ||
+    format === "mach-o" ||
+    format === "mach-o-universal" ||
+    format === "pe"
+    ? format
+    : null;
+export const classifyAndHashRootForInventory = async (path, directory, expectedMetadata, options, probeFacts) => {
+    if (directory && probeFacts !== undefined) {
+        abortIfNeeded(options.signal);
+        throw new ArtifactReaderFailure("integrity", `Root artifact changed before inventory: ${path}`, { integrityCheck: "container-identity" });
+    }
+    if (directory && options.expectedRootSha256 !== undefined)
+        throw new ArtifactReaderFailure("integrity", `Artifact root changed after target admission: expected an admitted file at ${path}, observed a directory`, {
+            integrityCheck: "admitted-identity",
+            userMessage: "The opened file was replaced by a directory. Select the intended artifact and reopen it before retrying.",
+        });
+    if (directory)
+        return {
+            format: "directory",
+            digest: null,
+            rootSource: undefined,
+            readerAdmission: undefined,
+        };
+    if (options.expectedRootSha256 !== undefined)
+        await assertArtifactSelectedSource(path, options.selectedPath);
+    const source = await openRootArtifact(path, options.resourceScope, options.signal);
+    const { handle, initial } = source;
+    let outcome;
+    try {
+        if (!sameRegularFileState(expectedMetadata, initial))
+            throw new ArtifactReaderFailure("integrity", `Root artifact changed before inventory: ${path}`, { integrityCheck: "container-identity" });
+        if (options.maxRootFileBytes !== undefined &&
+            initial.size > options.maxRootFileBytes)
+            throw new ArtifactReaderFailure("limit", `Selected artifact exceeds byte limit (${String(initial.size)} > ${String(options.maxRootFileBytes)} bytes): ${path}`, { boundary: "file-size", observedBytes: BigInt(initial.size) });
+        const probes = new ArtifactEmbeddedFormatProbes(path, source, options.signal, probeFacts, options.readerLimits);
+        const admittedDigest = options.expectedRootSha256 === undefined
+            ? undefined
+            : await classifyStableRootArtifactHandle(path, handle, initial, options.signal);
+        if (admittedDigest !== undefined)
+            assertAdmittedRootDigest(path, options.expectedRootSha256, admittedDigest.sha256);
+        const { admission: classified, rootNativeFacts } = await classifyRootFormat(path, source, probes, options.signal, options.asarHeaderAdmission, options.selectedPath, options.espFlashSelection, options.selectedRootFormat, options.readerLimits);
+        const format = typeof classified === "string" ? classified : classified.kind;
+        const digest = admittedDigest ??
+            (await classifyStableRootArtifactHandle(path, handle, initial, options.signal));
+        const retainSource = artifactFormatDescriptor(format)?.retainClassifiedSource === true;
+        const recognitionLimitations = probes.recognitionLimitations();
+        outcome = {
+            kind: "completed",
+            value: {
+                format,
+                digest,
+                rootNativeFacts,
+                ...(recognitionLimitations.length === 0
+                    ? {}
+                    : { recognitionLimitations }),
+                rootSource: retainSource || options.retainRootSource === true
+                    ? source
+                    : undefined,
+                readerAdmission: typeof classified !== "string"
+                    ? classified
+                    : retainSource
+                        ? source
+                        : undefined,
+            },
+        };
+    }
+    catch (cause) {
+        outcome = { kind: "failed", cause };
+    }
+    if (outcome.kind === "failed" || outcome.value.rootSource === undefined) {
+        await releaseRootArtifact(path, source.owner, options.resourceScope, outcome.kind === "completed"
+            ? { kind: "completed", digest: outcome.value.digest }
+            : outcome, options.signal);
+    }
+    if (outcome.kind === "failed")
+        throw outcome.cause;
+    return outcome.value;
+};
+export const classifyEmbeddedExecutablePackage = async (probes, nativeFormat, signal) => {
+    const sea = await probes.nodeSea();
+    abortIfNeeded(signal);
+    if (sea !== undefined)
+        return {
+            status: "present",
+            package: { format: "node-sea", location: sea },
+        };
+    const bun = await probes.bunStandalone();
+    if (bun.status === "present")
+        return {
+            status: "present",
+            package: { format: "bun-standalone", probe: bun },
+        };
+    const deno = await probes.denoStandalone();
+    if (deno.status === "present")
+        return {
+            status: "present",
+            package: { format: "deno-standalone", probe: deno },
+        };
+    const packaged = await probes.pyInstaller();
+    abortIfNeeded(signal);
+    if (nativeFormat !== "mach-o-universal") {
+        const headerOffset = await probes.dotnetBundle();
+        if (headerOffset !== undefined)
+            return {
+                status: "present",
+                package: { format: "dotnet-bundle", headerOffset },
+            };
+    }
+    if (packaged !== undefined)
+        return {
+            status: "present",
+            package: { format: "pyinstaller", cookie: packaged },
+        };
+    const limitations = probes.recognitionLimitations();
+    if (limitations.length > 0)
+        return { status: "unknown", limitations };
+    return { status: "absent" };
+};
+export const hasEmbeddedManagedResources = async (probes) => {
+    const managed = await probes.managedImage();
+    if (managed.state === "malformed")
+        throw malformedArtifact("dotnet-assembly", managed.reason, {
+            field: "cli-header",
+        });
+    return managed.state === "located" && managed.location.resources !== null;
+};
+const NO_ROOT_NATIVE_FACTS = {
+    nativeFormat: null,
+    malformedPe: false,
+};
+const readRootHeaderEvidence = async (handle, evidence, archiveBytes, signal) => {
+    const fatEvidence = await readRootFatSliceHeaders(handle, evidence, signal);
+    const mzWindowsHeaderRecord = await readRootMzWindowsHeaderRecord(handle, fatEvidence, archiveBytes, signal);
+    const mzWindowsHeaderSignature = mzWindowsHeaderRecord === undefined
+        ? fatEvidence.mzWindowsHeaderSignature
+        : {
+            offset: mzWindowsHeaderRecord.offset,
+            bytes: mzWindowsHeaderRecord.bytes.subarray(0, 4),
+        };
+    return {
+        ...fatEvidence,
+        ...(mzWindowsHeaderSignature === undefined
+            ? {}
+            : { mzWindowsHeaderSignature }),
+        ...(mzWindowsHeaderRecord === undefined ? {} : { mzWindowsHeaderRecord }),
+    };
+};
+const classifyRootFormat = async (path, source, embeddedProbes, signal, asarHeaderAdmission, selectedPath, espFlashSelection, selectedRootFormat, readerLimits = resolveArtifactReaderLimits()) => {
+    const { handle } = source;
+    const probe = createArtifactClassificationProbe(asarHeaderAdmission);
+    const chunk = Buffer.alloc(64 * 1024);
+    while (probe.length < probe.limit) {
+        abortIfNeeded(signal);
+        const read = await handle.read(chunk, 0, Math.min(chunk.length, probe.limit - probe.length), probe.length);
+        abortIfNeeded(signal);
+        if (read.bytesRead === 0)
+            break;
+        probe.write(chunk.subarray(0, read.bytesRead));
+    }
+    const archiveBytes = (await handle.stat()).size;
+    const evidence = probe.finish(archiveBytes);
+    abortIfNeeded(signal);
+    try {
+        await assertStableRegularFileIdentity(handle, path, source.initial, {
+            symlinks: "reject",
+            ...(signal === undefined ? {} : { signal }),
+        });
+    }
+    catch (cause) {
+        if (cause instanceof RegularFileChangedError)
+            throw new ArtifactReaderFailure("integrity", `Root artifact changed during classification: ${path}`, { cause: cause.cause ?? cause, integrityCheck: "container-identity" });
+        throw artifactOperationCause(cause);
+    }
+    const read = createCachedPrefixReader(handle, evidence.prefix, archiveBytes, () => abortIfNeeded(signal));
+    const locateFlash = (selection, explicit) => locateEspFlashLayout(archiveBytes, read, selection, {
+        explicit,
+        ...(signal === undefined ? {} : { signal }),
+    });
+    if (espFlashSelection !== undefined) {
+        const selected = await locateFlash(espFlashSelection, true);
+        if (!selected.ok)
+            throw new ArtifactReaderFailure("unavailable", `ESP flash image layout is not recognized: ${selected.error}`);
+        return {
+            admission: { kind: "esp-flash-image", source, location: selected.value },
+            rootNativeFacts: NO_ROOT_NATIVE_FACTS,
+        };
+    }
+    if (selectedRootFormat === "esp8266-image") {
+        const admitted = admitEsp8266ImageHeader(evidence.prefix, archiveBytes);
+        if (!admitted.ok)
+            throw espImageReaderFailure(admitted.error, "esp8266-image");
+        return {
+            admission: "esp8266-image",
+            rootNativeFacts: NO_ROOT_NATIVE_FACTS,
+        };
+    }
+    if (nesContainerFormat(evidence.prefix) !== undefined)
+        return { admission: "ines", rootNativeFacts: NO_ROOT_NATIVE_FACTS };
+    const classificationPath = artifactNameForClassification(selectedPath ?? path, path);
+    const lower = classificationPath.toLowerCase();
+    if (hasZipSignature(evidence.prefix))
+        return {
+            admission: zipRootPackageFormat(lower),
+            rootNativeFacts: NO_ROOT_NATIVE_FACTS,
+        };
+    if (lower.endsWith(".pkg") && hasXarMagic(evidence.prefix))
+        return { admission: "pkg", rootNativeFacts: NO_ROOT_NATIVE_FACTS };
+    if (lower.endsWith(".dmg") &&
+        (await hasDiskImageSignature(archiveBytes, read)))
+        return { admission: "dmg", rootNativeFacts: NO_ROOT_NATIVE_FACTS };
+    if (await probeUefiFlashImage(handle, signal, {
+        fileSize: archiveBytes,
+        prefix: evidence.prefix,
+    }))
+        return { admission: "uefi", rootNativeFacts: NO_ROOT_NATIVE_FACTS };
+    const pck = await embeddedProbes.godotPck(evidence.prefix);
+    if (pck !== undefined) {
+        const pckHeaderEvidence = await readRootHeaderEvidence(handle, evidence, archiveBytes, signal);
+        const pckContent = classifyArtifactContent(classificationPath, pckHeaderEvidence, archiveBytes);
+        return {
+            admission: { kind: "godot-pck", source, location: pck },
+            rootNativeFacts: {
+                nativeFormat: asRootNativeFormat(pckContent.format),
+                malformedPe: pckContent.malformedPe === true,
+            },
+        };
+    }
+    const flash = await locateFlash({}, false);
+    if (flash.ok)
+        return {
+            admission: { kind: "esp-flash-image", source, location: flash.value },
+            rootNativeFacts: NO_ROOT_NATIVE_FACTS,
+        };
+    const headerEvidence = await readRootHeaderEvidence(handle, evidence, archiveBytes, signal);
+    const suffix = headerEvidence.suffix === undefined &&
+        archiveBytes >= DFUSE_SUFFIX_BYTES &&
+        hasDfuSePrefix(evidence.prefix)
+        ? await read(archiveBytes - DFUSE_SUFFIX_BYTES, DFUSE_SUFFIX_BYTES)
+        : headerEvidence.suffix;
+    // Likewise the ISO 9660 descriptor signature lies past the bounded prefix.
+    const iso9660Descriptor = headerEvidence.iso9660Descriptor === undefined &&
+        archiveBytes >= ISO9660_RECOGNITION_BYTES
+        ? await read(ISO9660_DESCRIPTOR_OFFSET, ISO9660_SIGNATURE_BYTES)
+        : headerEvidence.iso9660Descriptor;
+    const classificationEvidence = {
+        ...headerEvidence,
+        ...(suffix === undefined ? {} : { suffix }),
+        ...(iso9660Descriptor === undefined ? {} : { iso9660Descriptor }),
+    };
+    const content = classifyArtifactContent(classificationPath, classificationEvidence, archiveBytes);
+    const format = content.format;
+    const rootNativeFacts = {
+        nativeFormat: asRootNativeFormat(format),
+        malformedPe: content.malformedPe === true,
+    };
+    if ((format === "file" || format === "unknown") &&
+        !claimsExecutableHeader(evidence.prefix, archiveBytes) &&
+        (await hasTrailingZipArchive(archiveBytes, read)))
+        return { admission: zipRootPackageFormat(lower), rootNativeFacts };
+    if (["elf", "pe", "mach-o", "mach-o-universal"].includes(format)) {
+        const embeddedProbe = await classifyEmbeddedExecutablePackage(embeddedProbes, format, signal);
+        const embedded = embeddedProbe.status === "present" ? embeddedProbe.package : undefined;
+        if (embedded?.format === "node-sea") {
+            try {
+                const decoded = await decodeNodeSeaBlob(await readNodeSeaBlob(source, embedded.location, signal, readerLimits.node_sea), signal, readerLimits.node_sea);
+                return {
+                    admission: {
+                        kind: "node-sea",
+                        source,
+                        location: embedded.location,
+                        decoded,
+                        limits: readerLimits.node_sea,
+                    },
+                    rootNativeFacts,
+                };
+            }
+            catch (cause) {
+                if (cause instanceof ArtifactReaderFailure &&
+                    (cause.reason === "malformed" ||
+                        cause.reason === "truncated" ||
+                        (cause.reason === "limit" &&
+                            (cause.readerLimit?.parameter ===
+                                "artifact_limits.node_sea.blob_bytes" ||
+                                cause.readerLimit === undefined)))) {
+                    abortIfNeeded(signal);
+                    embeddedProbes.recordNodeSeaRecognitionFailure(cause);
+                    return { admission: format, rootNativeFacts };
+                }
+                throw cause;
+            }
+        }
+        if (embedded?.format === "bun-standalone")
+            return {
+                admission: { kind: "bun-standalone", source, probe: embedded.probe },
+                rootNativeFacts,
+            };
+        if (embedded?.format === "deno-standalone")
+            return {
+                admission: { kind: "deno-standalone", source, probe: embedded.probe },
+                rootNativeFacts,
+            };
+        if (embedded?.format === "dotnet-bundle")
+            return {
+                admission: {
+                    kind: "dotnet-bundle",
+                    source,
+                    headerOffset: embedded.headerOffset,
+                },
+                rootNativeFacts,
+            };
+        if (embedded?.format === "pyinstaller")
+            return {
+                admission: {
+                    kind: "pyinstaller",
+                    source,
+                    cookie: embedded.cookie,
+                    carrierPathDialect: format === "pe" ? "windows" : "posix",
+                },
+                rootNativeFacts,
+            };
+        if (format === "elf" &&
+            embedded === undefined &&
+            (await locatesQualcommMbnHashSegment(read, archiveBytes)))
+            return { admission: "qualcomm-mbn", rootNativeFacts };
+        if (format === "pe" && embeddedProbe.status === "absent") {
+            const managed = await embeddedProbes.managedImage();
+            if (managed.state === "located" && managed.location.resources !== null)
+                return {
+                    admission: {
+                        kind: "dotnet-assembly",
+                        source,
+                        location: managed.location,
+                    },
+                    rootNativeFacts,
+                };
+        }
+    }
+    if (format === "asar" &&
+        evidence.asarHeader.state === "matched" &&
+        evidence.asarHeader.extents.archiveBytes === archiveBytes) {
+        return {
+            admission: {
+                kind: "asar",
+                source,
+                extents: {
+                    archiveBytes,
+                    headerBytes: evidence.asarHeader.extents.headerBytes,
+                    jsonBytes: evidence.asarHeader.extents.jsonBytes,
+                },
+                headerAdmission: evidence.asarHeader.admission,
+            },
+            rootNativeFacts,
+        };
+    }
+    return { admission: format, rootNativeFacts };
+};
+const readRootFatSliceHeaders = async (handle, evidence, signal) => {
+    const { fatHeader } = evidence;
+    if (fatHeader.state !== "parsed")
+        return evidence;
+    const { sliceHeadersByOffset } = await readFatSliceHeaders(fatHeader, async (offset, length) => {
+        const thinHeader = await readFileHandleRange(handle, offset, length, () => abortIfNeeded(signal));
+        abortIfNeeded(signal);
+        return thinHeader;
+    }, { existing: evidence.fatSliceHeadersByOffset, minSliceSize: 4 });
+    return { ...evidence, fatSliceHeadersByOffset: sliceHeadersByOffset };
+};
+const readRootMzWindowsHeaderRecord = async (handle, evidence, fileSize, signal) => {
+    const observation = observeMzWindowsHeader(evidence.prefix, fileSize);
+    if (observation.state !== "signature-needed" &&
+        !(observation.state === "declared" && observation.signature === "PE"))
+        return evidence.mzWindowsHeaderRecord;
+    const { offset } = observation;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= fileSize)
+        return evidence.mzWindowsHeaderRecord;
+    const window = Buffer.alloc(PE_RECORD_HEADER_BYTES + MAX_PE_OPTIONAL_HEADER_BYTES);
+    const existing = evidence.mzWindowsHeaderRecord?.offset === offset
+        ? evidence.mzWindowsHeaderRecord.bytes
+        : undefined;
+    const inline = offset < evidence.prefix.length
+        ? evidence.prefix.subarray(offset, Math.min(offset + PE_RECORD_HEADER_BYTES + MAX_PE_OPTIONAL_HEADER_BYTES, evidence.prefix.length))
+        : undefined;
+    const known = existing !== undefined &&
+        (inline === undefined || existing.length > inline.length)
+        ? existing
+        : inline;
+    known?.copy(window);
+    let available = known?.length ?? 0;
+    const requiredLength = () => {
+        if (available < 2 || window[0] !== 0x50 || window[1] !== 0x45)
+            return 2;
+        if (available < 4 || window[2] !== 0 || window[3] !== 0)
+            return 4;
+        if (available < PE_RECORD_HEADER_BYTES)
+            return PE_RECORD_HEADER_BYTES;
+        const optionalHeaderSize = new BinaryReader(window, true, "pe").u16(20);
+        return Math.min(PE_RECORD_HEADER_BYTES + optionalHeaderSize, PE_RECORD_HEADER_BYTES + MAX_PE_OPTIONAL_HEADER_BYTES);
+    };
+    while (available < requiredLength() && offset + available < fileSize) {
+        abortIfNeeded(signal);
+        const length = Math.min(requiredLength() - available, fileSize - offset - available);
+        const chunk = await readFileHandleRange(handle, offset + available, length, () => abortIfNeeded(signal), window.subarray(available, available + length));
+        abortIfNeeded(signal);
+        if (chunk.length === 0)
+            break;
+        available += chunk.length;
+    }
+    if (available === 0)
+        return undefined;
+    return { offset, bytes: window.subarray(0, available) };
+};
+export const assertAdmittedRootDigest = (path, expected, observed) => {
+    if (expected !== undefined && observed !== expected)
+        throw new ArtifactReaderFailure("integrity", `Artifact root changed after target admission at ${path}: expected ${expected}, observed ${observed}`, {
+            integrityCheck: "admitted-identity",
+            userMessage: "The artifact changed after it was opened. Reopen the selected artifact, then retry.",
+        });
+};

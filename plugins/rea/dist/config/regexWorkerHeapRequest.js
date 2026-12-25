@@ -1,0 +1,32 @@
+import { defaultedNumberSettingParser } from "./optionalSetting.js";
+import { DEFAULT_REGEX_WORKER_HEAP_REQUEST_MIB, MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB, MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB, } from "../domain/analysisResourceLimits.js";
+import { positiveDecimalIntegerSchema } from "../domain/positiveDecimalInteger.js";
+import { currentAnalysisSettingOverride } from "../domain/analysisOperationSnapshot.js";
+export const REGEX_WORKER_HEAP_REQUEST_SETTING = "REA_REGEX_WORKER_HEAP_REQUEST_MIB";
+export const DEFAULT_REGEX_WORKER_HEAP_REQUEST = {
+    heapMiB: DEFAULT_REGEX_WORKER_HEAP_REQUEST_MIB,
+    source: "default",
+};
+const regexWorkerHeapRequestConstraint = `${REGEX_WORKER_HEAP_REQUEST_SETTING} must be a decimal integer from ${String(MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} to ${String(MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB; the default is ${String(DEFAULT_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB. A request below ${String(MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB aborts the worker during startup, and a larger value is refused.`;
+export const regexWorkerHeapRequestMiBSchema = positiveDecimalIntegerSchema(MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB, MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB, regexWorkerHeapRequestConstraint);
+export const parseRegexWorkerHeapRequest = defaultedNumberSettingParser(REGEX_WORKER_HEAP_REQUEST_SETTING, regexWorkerHeapRequestMiBSchema, regexWorkerHeapRequestConstraint, DEFAULT_REGEX_WORKER_HEAP_REQUEST, (heapMiB) => ({ heapMiB, source: "setting" }));
+export const resolveRegexWorkerHeapRequest = (environment) => {
+    const override = currentAnalysisSettingOverride("regex.worker_heap_request_mib");
+    if (override !== undefined)
+        return { heapMiB: override, source: "runtime" };
+    const parsed = parseRegexWorkerHeapRequest(environment[REGEX_WORKER_HEAP_REQUEST_SETTING]);
+    if (!parsed.ok)
+        throw parsed.error;
+    return parsed.value;
+};
+const regexWorkerHeapFacts = (request) => `The effective ${REGEX_WORKER_HEAP_REQUEST_SETTING} value is ${String(request.heapMiB)} MiB (source ${request.source}; default ${String(DEFAULT_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB, floor ${String(MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB, maximum ${String(MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} MiB).`;
+export const regexWorkerHeapRequestRecovery = (request) => [
+    regexWorkerHeapFacts(request),
+    `Set ${REGEX_WORKER_HEAP_REQUEST_SETTING} in the environment that starts the next REA invocation. It must be a decimal integer from ${String(MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)} to ${String(MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB)}.`,
+    "A positive Node --max-old-space-size, including NODE_OPTIONS, overrides this request and sets the effective heap. That flag is not limited by this setting's floor or maximum. Raising host memory alone does not raise the request.",
+].join(" ");
+export const regexWorkerHeapRequestContinuingRecovery = (request) => [
+    regexWorkerHeapFacts(request),
+    `Call update_analysis_settings with setting regex.worker_heap_request_mib. It changes the request for the next worker in this session. The launch seed remains ${REGEX_WORKER_HEAP_REQUEST_SETTING}.`,
+    "A positive Node --max-old-space-size, including NODE_OPTIONS, overrides this request and sets the effective heap. That flag is not limited by this setting's floor or maximum. Raising host memory alone does not raise the request.",
+].join(" ");

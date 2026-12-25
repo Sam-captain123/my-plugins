@@ -1,0 +1,360 @@
+import { __esmMin } from "./rolldown-runtime-CMYIdR5l.js";
+import { decodeUtf8PreservingBomOrNull, init_strictUtf8 } from "./cliOutput-BEhRRYpR.js";
+import { BinaryReader, init_binaryContainer } from "./peSectionHeader-DEa34S86.js";
+import { ManagedHeapAmbiguityFailure, init_managedReaderFailure, managedFailure, readManagedValue } from "./managedUnresolvedDefinitions-CjviHthf.js";
+import { MANAGED_CODED_INDEXES, decodeMetadataCodedIndex, init_managedDecodeBudget, init_managedMemberOwnership, init_managedMemberReferenceRows, init_managedMetadataHeaps, init_managedMetadataLayout, init_managedTypeDefinitionRows, init_managedTypeNesting, managedDecodeBudget, memberDeclaringTypeRowLookup, metadataBlobOffset, metadataRowCursor, metadataRowOffset, metadataToken, readManagedCompressedUnsigned, readManagedTypeNesting, readMemberReferenceRowFacts, readMetadataBlob, readMetadataGuid, readMetadataString, readRequiredMetadataName, readTypeDefinitionRowFacts } from "./managedMemberOwnership-DwM1isfi.js";
+import { init_managedSignatureTypeNames, init_managedTypeReferences, managedTypeReferences } from "./managedSignatureTypeNames-BA5W2F-m.js";
+
+// dist/domain/managed/managedMetadataInventoryRows.js
+var publicKeyIdentity, readModule, readAssemblyVersion, readAssembly, assemblyRefHeader, readAssemblyReferenceName, readAssemblyReference, managedMetadataTypeNames, declaringTypeForMethod, attributeTypeName, decodeFixedString, readCustomAttribute, readManifestResourceRow, readResource;
+function init_managedMetadataInventoryRows() {
+	return (init_managedMetadataInventoryRows = __esmMin((() => {
+		init_binaryContainer();
+		init_strictUtf8();
+		init_managedMemberReferenceRows();
+		init_managedTypeDefinitionRows();
+		init_managedDecodeBudget();
+		init_managedTypeReferences();
+		init_managedSignatureTypeNames();
+		init_managedTypeNesting();
+		init_managedMemberOwnership();
+		init_managedMetadataLayout();
+		init_managedMetadataHeaps();
+		init_managedReaderFailure();
+		publicKeyIdentity = (bytes, flags, layout) => {
+			if (bytes.length === 0) return {
+				kind: "none",
+				byte_length: 0,
+				sha256: null,
+				token: null
+			};
+			const kind = (flags & 1) === 0 ? "public-key-token" : "public-key";
+			return {
+				kind,
+				byte_length: bytes.length,
+				sha256: managedDecodeBudget(layout).digest(bytes, "sha256"),
+				token: kind === "public-key" ? Buffer.from(managedDecodeBudget(layout).digest(bytes, "sha1"), "hex").subarray(-8).reverse().toString("hex") : bytes.length === 8 ? bytes.toString("hex") : null
+			};
+		};
+		readModule = (bytes, layout, issues) => {
+			const table = layout.table(0);
+			if (table === undefined || table.rowCount === 0) return null;
+			const ambiguousNames = layout.strings.kind === "ambiguous";
+			if (ambiguousNames && table.rowCount !== 1) return null;
+			const cursor = metadataRowCursor(bytes, layout, 0, 1);
+			const generation = cursor.u16();
+			const nameIndex = cursor.readIndex(layout.stringIndexSize);
+			const mvidIndex = cursor.readIndex(layout.guidIndexSize);
+			const encIndex = cursor.readIndex(layout.guidIndexSize);
+			const encBaseIndex = cursor.readIndex(layout.guidIndexSize);
+			const readName = () => readMetadataString(bytes, layout, nameIndex);
+			const name = table.rowCount === 1 ? readManagedValue(readName, issues) : readName();
+			const readGuid = (index) => {
+				const read = () => readMetadataGuid(bytes, layout, index);
+				return (name === undefined ? readManagedValue(read, issues) : read()) ?? null;
+			};
+			const facts = {
+				generation,
+				mvid: readGuid(mvidIndex),
+				enc_id: readGuid(encIndex),
+				enc_base_id: readGuid(encBaseIndex),
+				token: "0x00000001",
+				row_offset: table.offset
+			};
+			return name === undefined ? {
+				...facts,
+				name: null,
+				name_index: nameIndex
+			} : {
+				...facts,
+				name
+			};
+		};
+		readAssemblyVersion = (row) => [
+			row.u16(),
+			row.u16(),
+			row.u16(),
+			row.u16()
+		].join(".");
+		readAssembly = (bytes, layout) => {
+			const table = layout.table(32);
+			if (table === undefined || table.rowCount === 0) return null;
+			const cursor = metadataRowCursor(bytes, layout, 32, 1);
+			const hashAlgorithm = cursor.u32();
+			const version = readAssemblyVersion(cursor);
+			const flags = cursor.u32();
+			const key = readMetadataBlob(bytes, layout, cursor.readIndex(layout.blobIndexSize));
+			const name = cursor.readString(layout);
+			const culture = cursor.readString(layout);
+			return {
+				name,
+				version,
+				culture: culture.length === 0 ? null : culture,
+				flags,
+				hash_algorithm: hashAlgorithm,
+				public_key: publicKeyIdentity(key, flags, layout),
+				token: metadataToken(32, 1),
+				row_offset: table.offset
+			};
+		};
+		assemblyRefHeader = (bytes, layout, row) => {
+			const cursor = metadataRowCursor(bytes, layout, 35, row);
+			return {
+				cursor,
+				version: readAssemblyVersion(cursor),
+				flags: cursor.u32(),
+				keyIndex: cursor.readIndex(layout.blobIndexSize),
+				name: cursor.readString(layout),
+				token: metadataToken(35, row),
+				row_offset: cursor.start
+			};
+		};
+		readAssemblyReferenceName = (bytes, layout, row) => {
+			const { name, token, row_offset } = assemblyRefHeader(bytes, layout, row);
+			return {
+				name,
+				token,
+				row_offset
+			};
+		};
+		readAssemblyReference = (bytes, layout, row) => {
+			const { cursor, version, flags, keyIndex, name, token, row_offset } = assemblyRefHeader(bytes, layout, row);
+			try {
+				const keyOrToken = readMetadataBlob(bytes, layout, keyIndex);
+				const culture = cursor.readString(layout);
+				const hashValue = readMetadataBlob(bytes, layout, cursor.readIndex(layout.blobIndexSize));
+				const reference = {
+					name,
+					version,
+					culture: culture.length === 0 ? null : culture,
+					flags,
+					public_key_or_token: publicKeyIdentity(keyOrToken, flags, layout),
+					hash_value_sha256: hashValue.length === 0 ? null : managedDecodeBudget(layout).digest(hashValue, "sha256"),
+					hash_value_length: hashValue.length,
+					token,
+					row_offset
+				};
+				return {
+					name,
+					reference
+				};
+			} catch (cause) {
+				if (cause instanceof ManagedHeapAmbiguityFailure) return {
+					name,
+					reference: null
+				};
+				throw cause;
+			}
+		};
+		managedMetadataTypeNames = (bytes, layout, issues, parsedTypes, parsedReferences) => {
+			const nesting = parsedTypes?.nesting ?? readManagedTypeNesting(bytes, layout, issues);
+			const references = parsedReferences ?? managedTypeReferences(bytes, layout, issues);
+			const definitions = new Map();
+			if (parsedTypes !== undefined) {
+				managedDecodeBudget(layout).reserve(parsedTypes.types.length * 128, null);
+				for (const { row, type } of parsedTypes.types) definitions.set(row, type);
+			}
+			const cache = new Map();
+			const cacheUnresolved = (key) => {
+				cache.set(key, null);
+				return null;
+			};
+			const depthLimit = Symbol("type-name-depth-limit");
+			const resolve = (table, row, active = new Set()) => {
+				const key = `${String(table)}:${String(row)}`;
+				if (cache.has(key)) return cache.get(key) ?? null;
+				const descriptor = layout.table(table);
+				if (descriptor === undefined || row < 1 || row > descriptor.rowCount) return null;
+				if (active.has(key)) return cacheUnresolved(key);
+				if (active.size >= 64) return depthLimit;
+				managedDecodeBudget(layout).reserve(128, null);
+				let name;
+				let namespace;
+				let parentRow;
+				if (table === 1) {
+					const reference = references(row);
+					if (reference === null || !reference.scopeValid) return cacheUnresolved(key);
+					({name, namespace, enclosingRow: parentRow} = reference);
+				} else {
+					if (!nesting.complete) return cacheUnresolved(key);
+					const parsed = definitions.get(row);
+					if (parsedTypes !== undefined && parsed === undefined) return cacheUnresolved(key);
+					let flags;
+					if (parsed !== undefined) {
+						name = parsed.name;
+						namespace = parsed.namespace;
+						flags = parsed.flags;
+					} else {
+						const source = readTypeDefinitionRowFacts(bytes, layout, row);
+						flags = source.flags;
+						name = readRequiredMetadataName(bytes, layout, "TypeDef", metadataToken(2, row), source);
+						namespace = readMetadataString(bytes, layout, source.namespaceIndex);
+					}
+					parentRow = nesting.enclosing.get(row) ?? null;
+					const isNested = (flags & 7) >= 2;
+					if (isNested !== (parentRow !== null)) return cacheUnresolved(key);
+				}
+				let fullName;
+				let depth = 1;
+				let utf8Bytes = 0;
+				const nameBytes = Buffer.byteLength(name, "utf8");
+				if (parentRow === null) {
+					if (namespace.length === 0) {
+						fullName = name;
+						utf8Bytes = nameBytes;
+					} else {
+						utf8Bytes = Buffer.byteLength(namespace, "utf8") + 1 + nameBytes;
+						managedDecodeBudget(layout).reserveString(utf8Bytes, metadataRowOffset(layout, table, row));
+						fullName = `${namespace}.${name}`;
+					}
+				} else {
+					const parents = new Set(active);
+					parents.add(key);
+					const parent = resolve(table, parentRow, parents);
+					if (parent === depthLimit) return depthLimit;
+					if (parent === null) fullName = null;
+					else {
+						depth = parent.depth + 1;
+						utf8Bytes = parent.utf8Bytes + 1 + nameBytes;
+						managedDecodeBudget(layout).reserveString(utf8Bytes, metadataRowOffset(layout, table, row));
+						fullName = `${parent.fullName}+${name}`;
+					}
+				}
+				if (depth > 64) fullName = null;
+				const named = fullName === null ? null : {
+					fullName,
+					depth,
+					utf8Bytes
+				};
+				cache.set(key, named);
+				return named;
+			};
+			return (table, row) => {
+				const named = resolve(table, row);
+				return named === null || named === depthLimit ? null : named.fullName;
+			};
+		};
+		declaringTypeForMethod = (bytes, layout, methodRow, memberLists, typeName) => {
+			const owner = memberDeclaringTypeRowLookup(bytes, layout, 6, memberLists)(methodRow);
+			if (owner === 0) return null;
+			return typeName(2, owner);
+		};
+		attributeTypeName = (bytes, layout, constructor, memberLists, typeName) => {
+			const { table, row } = constructor;
+			if (table === 6) return declaringTypeForMethod(bytes, layout, row, memberLists, typeName);
+			const { parent } = readMemberReferenceRowFacts(bytes, layout, row);
+			if (parent.kind === "null") return null;
+			if (parent.table === 2 || parent.table === 1) return typeName(parent.table, parent.row);
+			if (parent.table === 6) return declaringTypeForMethod(bytes, layout, parent.row, memberLists, typeName);
+			return null;
+		};
+		decodeFixedString = (blob, layout) => {
+			if (blob.length < 3 || new BinaryReader(blob, true, "managed").u16(0) !== 1 || blob[2] === 255) return null;
+			const decoded = readManagedCompressedUnsigned(blob, 2);
+			if (!decoded.ok) return null;
+			const { value: length, width } = decoded.value;
+			const start = 2 + width;
+			if (start > blob.length - length) return null;
+			managedDecodeBudget(layout).reserveString(length, metadataBlobOffset(layout));
+			return decodeUtf8PreservingBomOrNull(blob.subarray(start, start + length));
+		};
+		readCustomAttribute = (bytes, layout, row, issues, memberLists, typeNames) => {
+			const cursor = metadataRowCursor(bytes, layout, 12, row);
+			const parentRaw = cursor.readIndex(layout.codedIndexSize("HasCustomAttribute"));
+			const typeOffset = cursor.offset;
+			const typeRaw = cursor.readIndex(layout.codedIndexSize("CustomAttributeType"));
+			const value = readMetadataBlob(bytes, layout, cursor.readIndex(layout.blobIndexSize));
+			const parent = decodeMetadataCodedIndex(parentRaw, MANAGED_CODED_INDEXES.HasCustomAttribute.bits, MANAGED_CODED_INDEXES.HasCustomAttribute.tables, layout.rowCounts);
+			if (parent.kind !== "valid") {
+				throw managedFailure("invalid-row", `metadata.CustomAttribute:${metadataToken(12, row)}`, `CustomAttribute parent coded index 0x${parentRaw.toString(16)} is invalid${parent.kind === "null" ? " because the required parent is null" : `: ${parent.reason}`}`, cursor.start);
+			}
+			const constructor = decodeMetadataCodedIndex(typeRaw, MANAGED_CODED_INDEXES.CustomAttributeType.bits, MANAGED_CODED_INDEXES.CustomAttributeType.tables, layout.rowCounts);
+			if (constructor.kind !== "valid") {
+				issues.push({
+					code: "invalid-row",
+					scope: `metadata.CustomAttribute:${metadataToken(12, row)}`,
+					offset: typeOffset,
+					detail: constructor.kind === "null" ? "CustomAttribute constructor coded index 0x0 is null, but Type must reference a MethodDef or MemberRef row" : `CustomAttribute constructor coded index 0x${typeRaw.toString(16)} is invalid: ${constructor.reason}`
+				});
+			}
+			let typeName = null;
+			if (constructor.kind === "valid") typeName = readManagedValue(() => attributeTypeName(bytes, layout, constructor, memberLists, typeNames), issues) ?? null;
+			return {
+				parent_token: parent.token,
+				constructor_token: constructor.kind === "valid" ? constructor.token : null,
+				type_name: typeName,
+				value_length: value.length,
+				value_sha256: managedDecodeBudget(layout).digest(value, "sha256"),
+				decoded_fixed_string: typeName === "System.Runtime.Versioning.TargetFrameworkAttribute" ? decodeFixedString(value, layout) : null,
+				token: metadataToken(12, row),
+				row_offset: cursor.start
+			};
+		};
+		readManifestResourceRow = (bytes, layout, row, issues) => {
+			const cursor = metadataRowCursor(bytes, layout, 40, row);
+			const declaredOffset = cursor.u32();
+			const flags = cursor.u32();
+			const name = cursor.readString(layout);
+			const implementationOffset = cursor.offset;
+			const implementationRaw = cursor.readIndex(layout.codedIndexSize("Implementation"));
+			const implementation = decodeMetadataCodedIndex(implementationRaw, MANAGED_CODED_INDEXES.Implementation.bits, MANAGED_CODED_INDEXES.Implementation.tables, layout.rowCounts);
+			if (implementation.kind === "invalid") issues.push({
+				code: "invalid-row",
+				scope: `metadata.ManifestResource:${metadataToken(40, row)}`,
+				offset: implementationOffset,
+				detail: `ManifestResource implementation coded index 0x${implementationRaw.toString(16)} is invalid: ${implementation.reason}`
+			});
+			return {
+				token: metadataToken(40, row),
+				rowOffset: cursor.start,
+				declaredOffset,
+				flags,
+				name,
+				visibility: (flags & 7) === 1 ? "public" : (flags & 7) === 2 ? "private" : "unknown",
+				implementation
+			};
+		};
+		readResource = ({ bytes, layout, row, directory, issues }) => {
+			const { declaredOffset, flags, name, visibility, implementation, token, rowOffset } = readManifestResourceRow(bytes, layout, row, issues);
+			let dataLength = null;
+			let dataSha256 = null;
+			if (implementation.kind === "null") {
+				if (directory === null || declaredOffset > directory.size - 4) {
+					issues.push({
+						code: "invalid-resource",
+						scope: `metadata.ManifestResource:${metadataToken(40, row)}`,
+						offset: directory?.offset ?? null,
+						detail: "Embedded resource offset leaves the CLI resources directory"
+					});
+				} else {
+					const start = directory.offset + declaredOffset;
+					dataLength = new BinaryReader(bytes, true, "managed-pe").u32(start);
+					if (dataLength > directory.size - declaredOffset - 4) {
+						issues.push({
+							code: "invalid-resource",
+							scope: `metadata.ManifestResource:${metadataToken(40, row)}`,
+							offset: start,
+							detail: "Embedded resource length leaves the CLI resources directory"
+						});
+					} else {
+						dataSha256 = managedDecodeBudget(layout).digest(bytes.subarray(start + 4, start + 4 + dataLength), "sha256");
+					}
+				}
+			}
+			return {
+				name,
+				flags,
+				visibility,
+				implementation_token: implementation.kind === "valid" ? implementation.token : null,
+				embedded: implementation.kind === "null",
+				declared_offset: declaredOffset,
+				data_length: dataLength,
+				data_sha256: dataSha256,
+				token,
+				row_offset: rowOffset
+			};
+		};
+	})))();
+}
+
+export { init_managedMetadataInventoryRows, managedMetadataTypeNames, readAssembly, readAssemblyReference, readAssemblyReferenceName, readCustomAttribute, readManifestResourceRow, readModule, readResource };

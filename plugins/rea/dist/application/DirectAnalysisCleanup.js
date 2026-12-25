@@ -1,0 +1,123 @@
+import { sourcePublicationRecoveryOf, } from "../domain/analysisErrorBase.js";
+import { analysisErrorRetry, childFailureDiagnostics, projectAnalysisError, } from "../domain/analysisErrorProjection.js";
+import { analysisErrorUserMessage, composedCallerGuidance, } from "../domain/analysisErrorPresentation.js";
+import { jsonValueSchema } from "../domain/jsonValue.js";
+import { ProviderAdapterError } from "../domain/providerAdapterError.js";
+import { err } from "../domain/result.js";
+import { analysisErrorWithCleanupFailure, analysisErrorWithCloseRejection, withInheritedCleanupOwnership, } from "../domain/analysisErrorCleanup.js";
+import { withEvidenceCallerInputPath } from "../domain/evidence.js";
+import { recognizeEvidence } from "../domain/evidenceValidation.js";
+import { isRecord } from "../kernel/isRecord.js";
+export const projectInvocationFailure = (error) => projectAnalysisError(error, "invocation");
+export const projectDirectAnalysisFailure = (error, callerInputPath) => {
+    const projection = projectInvocationFailure(error);
+    const partial = projection.details?.partial_observation;
+    const wrapped = isRecord(partial) && partial.kind === "unretained-evidence";
+    const observation = recognizeEvidence(wrapped ? partial.evidence : partial);
+    const rebound = !observation.ok || observation.value === undefined
+        ? undefined
+        : withEvidenceCallerInputPath(observation.value, callerInputPath);
+    const completed = sourcePublicationRecoveryOf(error)?.completed;
+    const completedWithPath = completed?.kind === "unretained-evidence" ||
+        completed?.kind === "inline-evidence"
+        ? {
+            ...completed,
+            evidence: withEvidenceCallerInputPath(completed.evidence, callerInputPath),
+        }
+        : completed?.kind === "unretained-observation"
+            ? {
+                ...completed,
+                observation: {
+                    ...completed.observation,
+                    caller_input_path: callerInputPath,
+                },
+            }
+            : undefined;
+    if (rebound === undefined && completedWithPath === undefined)
+        return projection;
+    return {
+        ...projection,
+        details: {
+            ...projection.details,
+            ...(rebound === undefined
+                ? {}
+                : {
+                    partial_observation: wrapped
+                        ? { ...partial, evidence: rebound }
+                        : rebound,
+                }),
+            ...(completedWithPath === undefined
+                ? {}
+                : { completed_observation: completedWithPath }),
+        },
+    };
+};
+export const withSessionCleanup = async (session, operation, onCleanupFailure) => {
+    let value;
+    try {
+        value = await operation();
+    }
+    catch (cause) {
+        const closed = await session.close();
+        if (!closed.ok)
+            throw new AggregateError([cause, closed.error], "Analysis and provider cleanup both failed", { cause });
+        throw cause;
+    }
+    const closed = await session.close();
+    return closed.ok ? value : onCleanupFailure(value, closed.error);
+};
+const cleanupIncompleteRetry = (failure) => {
+    const retry = analysisErrorRetry(failure);
+    return retry === "same_call" ? "change_first" : retry;
+};
+export const directAnalysisCleanupFailure = (result, error, callerInputPath) => {
+    const project = (failure) => callerInputPath === undefined
+        ? projectInvocationFailure(failure)
+        : projectDirectAnalysisFailure(failure, callerInputPath);
+    const cleanup = project(error);
+    if (!result.ok) {
+        const primary = project(result.error);
+        const combined = analysisErrorWithCleanupFailure(result.error, error);
+        return {
+            error: "Analysis failed",
+            ...primary,
+            code: "cleanup_incomplete",
+            retryable: false,
+            retry_class: cleanupIncompleteRetry(combined),
+            remediation: cleanup.remediation,
+            details: {
+                ...primary.details,
+                resources: [...combined.cleanupResources],
+                cleanup: "incomplete",
+                execution_failure: primary.details?.execution_failure ?? primary.code,
+                cleanup_error: cleanup,
+            },
+        };
+    }
+    return {
+        error: "Analysis failed",
+        ...cleanup,
+        code: "cleanup_incomplete",
+        retryable: false,
+        retry_class: cleanupIncompleteRetry(error),
+        details: {
+            ...cleanup.details,
+            cleanup: "incomplete",
+            partial_observation: result.value,
+        },
+    };
+};
+export const managedAnalysisCleanupFailure = (result, error) => {
+    if (!result.ok)
+        return err(analysisErrorWithCloseRejection(result.error, error));
+    const failure = new ProviderAdapterError(error instanceof ProviderAdapterError ? error.providerId : "rea", "close_binary", {
+        cause: error,
+        ...composedCallerGuidance({ remediation: error }),
+        cleanup: {
+            reason: analysisErrorUserMessage(error, "invocation"),
+            resources: error.cleanupResources,
+        },
+        ...childFailureDiagnostics({ cleanup_error: { error } }, { partial_observation: jsonValueSchema.parse(result.value) }),
+    });
+    return err(withInheritedCleanupOwnership(failure, error));
+};

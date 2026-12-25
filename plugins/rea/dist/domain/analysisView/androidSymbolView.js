@@ -1,0 +1,39 @@
+import { androidResultSchemas } from "../android/androidAnalysis.js";
+import { completeSummaryView, subjectContext } from "./analysisViewBase.js";
+import { ownedView, } from "./analysisViewShape.js";
+import { ANALYSIS_VIEW_PAGE_BYTES as PAGE_BYTES, analysisViewPageTooLarge, invalidAnalysisViewOperation, invalidAnalysisView, } from "./analysisViewErrors.js";
+import { viewPageBytesWithDigest } from "./analysisViewPageBudget.js";
+import { createAnalysisViewResultReader } from "./analysisViewParent.js";
+export const androidMethodSummarySchema = androidResultSchemas.inspect_android_method;
+const readMethod = createAnalysisViewResultReader(androidMethodSummarySchema);
+export const projectAndroidSymbolSummary = (parent, admitted) => {
+    const view = ownedView(admitted, "summary");
+    if (view === undefined)
+        return invalidAnalysisView("Android method Evidence supports summary views.");
+    if (parent.operation !== "inspect_android_method")
+        return invalidAnalysisViewOperation("Android method summaries require method inspection Evidence.");
+    const context = subjectContext(parent, parent.operation, "Android symbol summaries require the recorded APK subject identity.");
+    if (!context.ok)
+        return context;
+    const parsed = readMethod(parent);
+    if (!parsed.ok)
+        return parsed;
+    const summary = completeSummaryView({
+        ...context.value,
+        unknowns: [
+            "Static class and method analysis does not establish runtime behavior or APK authenticity.",
+            ...(parsed.value.source === null
+                ? [parsed.value.body_unavailable_reason]
+                : []),
+            ...(parsed.value.source?.status === "partial"
+                ? [
+                    "The selected method source is partial; retained text does not establish a complete method body.",
+                ]
+                : []),
+        ],
+    }, view, parsed.value);
+    return summary.ok &&
+        viewPageBytesWithDigest(summary.value) > PAGE_BYTES
+        ? analysisViewPageTooLarge(parent.evidenceId, "The complete Android method summary exceeds the analysis-view byte budget. Read complete parent Evidence.", { narrowing: "Select complete detail." })
+        : summary;
+};

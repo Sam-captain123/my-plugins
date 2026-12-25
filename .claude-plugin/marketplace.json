@@ -15,6 +15,12 @@
       "source": "./plugins/agent-skills",
       "description": "工程全流程技能集（复制自 github.com/addyosmani/agent-skills，MIT）",
       "version": "0.6.18"
+    },
+    {
+      "name": "rea",
+      "source": "./plugins/rea",
+      "description": "Reverse engineer anything，逆向分析工具（复制自 npm 包 rea-agents，源码 github.com/morluto/rea，MIT）",
+      "version": "7.2.0"
     }
   ]
 }

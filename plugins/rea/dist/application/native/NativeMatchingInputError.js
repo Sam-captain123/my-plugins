@@ -1,0 +1,13 @@
+import { evidenceInputSchema } from "../../domain/evidenceReference.js";
+import { AnalysisInputError } from "../../domain/analysisErrorCore.js";
+import { EvidenceIntegrityError } from "../../domain/evidenceErrors.js";
+import { projectInputIssues } from "../../domain/inputIssueProjection.js";
+export const nativeMatchingInputError = (input, path, operation, failure) => {
+    const shape = evidenceInputSchema.safeParse(input);
+    if (shape.success)
+        return failure;
+    return new AnalysisInputError(operation, { cause: failure }, projectInputIssues(shape.error.issues, input).map((issue) => ({
+        ...issue,
+        path: [...path, ...issue.path],
+    })));
+};

@@ -1,0 +1,80 @@
+import { open, readFile, writeFile } from "node:fs/promises";
+import { z } from "zod";
+import { inspectSqliteDatabaseInputSchema } from "../domain/sqlite/sqliteDatabase.js";
+import { foreignHeaderPrefix, SQLITE_HEADER } from "../domain/sqliteFormat.js";
+import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
+import { withOwnedFileHandle } from "../filesystem/OwnedRegularFile.js";
+import { readFileHandleRange } from "../filesystem/readFileHandleRange.js";
+import { inspectSqliteDatabaseSnapshot } from "./SqliteDatabaseInspection.js";
+import { SQLITE_DATABASE_LIMITS, SqliteColumnEvaluationFailure, SqliteColumnLimitFailure, SqliteInspectionFailure, SqliteNotADatabaseFailure, sqlitePrimaryResultCode, } from "./SqliteDatabaseLimits.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+// SQLite can return NOTADB for a corrupt database with a valid signature.
+const SQLITE_NOTADB = 26;
+const classifyRejectedHeader = async (path) => {
+    const owner = new OwnedFileHandle(await open(path, "r"));
+    return withOwnedFileHandle(path, owner, {}, async (handle) => {
+        const prefix = await readFileHandleRange(handle, 0, SQLITE_HEADER.length);
+        return foreignHeaderPrefix(prefix) ? "unrecognized" : "malformed";
+    });
+};
+const requestSchema = z.strictObject({
+    snapshot_path: z.string(),
+    reply_path: z.string(),
+    input: inspectSqliteDatabaseInputSchema,
+});
+const main = async () => {
+    const requestPath = process.argv[2];
+    if (requestPath === undefined)
+        throw new Error("Owned SQLite worker request path missing.");
+    const request = requestSchema.parse(JSON.parse(await readFile(requestPath, "utf8")));
+    let reply;
+    try {
+        reply = {
+            ok: true,
+            inspection: inspectSqliteDatabaseSnapshot(request.snapshot_path, request.input),
+        };
+    }
+    catch (cause) {
+        const code = sqlitePrimaryResultCode(cause);
+        const message = errorMessage(cause);
+        reply =
+            cause instanceof SqliteColumnEvaluationFailure
+                ? {
+                    ok: false,
+                    reason: cause.reason,
+                    message,
+                    readable_columns: cause.readableColumns,
+                }
+                : cause instanceof SqliteColumnLimitFailure
+                    ? {
+                        ok: false,
+                        reason: cause.reason,
+                        message,
+                        selected_columns: cause.selectedColumns,
+                        engine_column_limit: cause.engineColumnLimit,
+                    }
+                    : {
+                        ok: false,
+                        reason: code === SQLITE_NOTADB ||
+                            cause instanceof SqliteNotADatabaseFailure
+                            ? await classifyRejectedHeader(request.snapshot_path)
+                            : cause instanceof SqliteInspectionFailure
+                                ? cause.reason
+                                : code === 7
+                                    ? "memory"
+                                    : code === 18
+                                        ? "output-limit"
+                                        : "malformed",
+                        message,
+                    };
+    }
+    let encoded = JSON.stringify(reply);
+    if (Buffer.byteLength(encoded) > SQLITE_DATABASE_LIMITS.outputBytes)
+        encoded = JSON.stringify({
+            ok: false,
+            reason: "output-limit",
+            message: "Complete SQLite evidence exceeds the 16 MiB JSON reply budget; no partial success was returned.",
+        });
+    await writeFile(request.reply_path, encoded, { flag: "wx", mode: 0o600 });
+};
+await main();

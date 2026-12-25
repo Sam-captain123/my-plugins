@@ -1,0 +1,69 @@
+import { inspectBufferedArtifact } from "../providers/inspectBufferedArtifact.js";
+import { PYTHON_PYC_PROVIDER_IDENTITY } from "./PythonPycProviderIdentity.js";
+import { closeArtifactScope, ArtifactResourceScope, } from "../resources/index.js";
+import { AnalysisResourceConstraintError } from "../domain/analysisErrorCore.js";
+import { PYTHON_PYC_READ_BUDGETS, pythonPycBudgetLimit, } from "../domain/python/pythonPyc.js";
+import { PYTHON_PYC_FORMAT, pythonPycLimitControls, } from "./PythonPyc.errors.js";
+import { isParseLimit, parseLimitConstraint, } from "../domain/parseFailureAnalysisError.js";
+import { parsePythonPyc } from "./PythonPycParser.js";
+import { projectOfflineArtifactFailure } from "../providers/classifyProviderFailure.js";
+const OPERATION = "inspect_python_pyc";
+/**
+ * Recovery for the caller-selected budgets that determine one parser limit.
+ * A limit owned by one control is typed, with the requirement the parser
+ * measured, so the shared refusal owner states whether raising it can help.
+ * A product of several controls names each as a related parameter, since no
+ * single range applies.
+ */
+const parserLimitRecovery = (input, fields, required) => {
+    const [only] = fields;
+    if (fields.length === 1 && only !== undefined)
+        return {
+            retryable: false,
+            limit: {
+                ...pythonPycBudgetLimit(only, input[only]),
+                ...(typeof required === "number" ? { required_value: required } : {}),
+            },
+        };
+    const actions = fields.map((field) => {
+        const selected = input[field];
+        const { maximum } = PYTHON_PYC_READ_BUDGETS[field];
+        return selected < maximum
+            ? `Raise ${field} above ${String(selected)}, up to ${String(maximum)}, on the next call.`
+            : `${field} is at this operation's maximum of ${String(maximum)}; select a complete artifact within that bound.`;
+    });
+    return {
+        retryable: false,
+        ...(fields.length > 1 ? { related: { parameters: [...fields] } } : {}),
+        remediationAction: `${actions.join(" ")} Repeating the unchanged request fails the same way; waiting or adding host memory does not raise these parser limits.`,
+    };
+};
+const failureFor = (cause, input, snapshot) => {
+    return projectOfflineArtifactFailure(cause, {
+        operation: OPERATION,
+        providerId: PYTHON_PYC_PROVIDER_IDENTITY.id,
+        path: input.path,
+        description: "pyc",
+        recognise: (failure) => {
+            if (!isParseLimit(failure, PYTHON_PYC_FORMAT))
+                return undefined;
+            const { name } = failure.failure.limit;
+            return parseLimitConstraint(OPERATION, name === "max_depth" ? "capacity" : "memory", failure, parserLimitRecovery(input, pythonPycLimitControls(name), failure.failure.limit.required));
+        },
+        fileSize: (failure) => new AnalysisResourceConstraintError(OPERATION, "file-size", failure.message, { max_file_bytes: input.max_file_bytes }, {
+            cause: failure,
+            ...parserLimitRecovery(input, ["max_file_bytes"]),
+        }),
+    }, snapshot);
+};
+/** Portable parser over one bounded, identity-checked regular file. */
+export class PythonPycProvider {
+    identity = PYTHON_PYC_PROVIDER_IDENTITY;
+    #resources = new ArtifactResourceScope();
+    close() {
+        return closeArtifactScope(this.#resources, PYTHON_PYC_PROVIDER_IDENTITY, OPERATION);
+    }
+    inspect(input, options) {
+        return inspectBufferedArtifact(this.#resources, input, options, (selected) => selected.max_file_bytes, parsePythonPyc, failureFor);
+    }
+}

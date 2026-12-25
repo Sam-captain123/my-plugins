@@ -1,0 +1,283 @@
+import { __esmMin } from "./rolldown-runtime-CMYIdR5l.js";
+import { posix } from "node:path";
+import { compositeKey, init_unicodeCodePointOrder } from "./cliOutput-BEhRRYpR.js";
+
+// dist/domain/javascript/javascriptSupabaseSdkEndpointUrl.js
+var supabaseSdkEndpointUrl;
+function init_javascriptSupabaseSdkEndpointUrl() {
+	return (init_javascriptSupabaseSdkEndpointUrl = __esmMin((() => {
+		supabaseSdkEndpointUrl = (path, baseUrl) => {
+			if (baseUrl == null) return path;
+			const service = /^\/(rest|storage|functions)\/v1(?=\/|$)/u.exec(path);
+			if (service === null) return path;
+			return new URL(service[0].slice(1), baseUrl).href + path.slice(service[0].length);
+		};
+	})))();
+}
+
+// dist/domain/javascript/javascriptClientSdkEndpoints.js
+var resolveRelativeUnitId, resolveBundleClientSdkFindings;
+function init_javascriptClientSdkEndpoints() {
+	return (init_javascriptClientSdkEndpoints = __esmMin((() => {
+		init_unicodeCodePointOrder();
+		init_javascriptSupabaseSdkEndpointUrl();
+		resolveRelativeUnitId = (fromId, fromUrl, specifier, knownIds, idsByUrl) => {
+			if (!specifier.startsWith(".") && !specifier.startsWith("/")) return undefined;
+			const baseUrl = fromUrl !== undefined && /^https?:\/\//iu.test(fromUrl) ? fromUrl : /^https?:\/\//iu.test(fromId) ? fromId : undefined;
+			if (baseUrl !== undefined) {
+				try {
+					const resolved = new URL(specifier, baseUrl).href;
+					if (knownIds.has(resolved)) return resolved;
+					const byUrl = idsByUrl.get(resolved);
+					if (byUrl !== undefined) return byUrl;
+				} catch {
+					return undefined;
+				}
+				return undefined;
+			}
+			if (!specifier.startsWith(".")) return undefined;
+			const base = posix.dirname(fromId);
+			const candidate = posix.normalize(posix.join(base, specifier));
+			if (knownIds.has(candidate)) return candidate;
+			for (const ext of [
+				".js",
+				".mjs",
+				".cjs",
+				".ts",
+				".tsx",
+				".jsx"
+			]) {
+				if (knownIds.has(`${candidate}${ext}`)) return `${candidate}${ext}`;
+				if (knownIds.has(posix.join(candidate, `index${ext}`))) return posix.join(candidate, `index${ext}`);
+			}
+			return undefined;
+		};
+		resolveBundleClientSdkFindings = (units) => {
+			const knownIds = new Set(units.map((unit) => unit.id));
+			const idsByUrl = new Map();
+			const urlById = new Map();
+			for (const unit of units) {
+				if (unit.url !== undefined && unit.url.length > 0) {
+					if (!idsByUrl.has(unit.url)) idsByUrl.set(unit.url, unit.id);
+					urlById.set(unit.id, unit.url);
+				}
+			}
+			const originsByProfile = new Map();
+			const markersByUnitProfile = new Map();
+			const exportedByUnit = new Map();
+			const reexportedByUnit = new Map();
+			const localExportsByUnit = new Map();
+			const wildcardsByUnit = new Map();
+			for (const unit of units) {
+				for (const summary of unit.sdkClients) {
+					if (summary.has_sdk_marker) {
+						let marked = markersByUnitProfile.get(unit.id);
+						if (marked === undefined) {
+							marked = new Set();
+							markersByUnitProfile.set(unit.id, marked);
+						}
+						marked.add(summary.profile);
+					}
+					let origins = originsByProfile.get(summary.profile);
+					if (origins === undefined) {
+						origins = new Set();
+						originsByProfile.set(summary.profile, origins);
+					}
+					for (const origin of summary.origins) origins.add(origin);
+					if (summary.exported_clients.length > 0) {
+						let byProfile = exportedByUnit.get(unit.id);
+						if (byProfile === undefined) {
+							byProfile = new Map();
+							exportedByUnit.set(unit.id, byProfile);
+						}
+						let exportsMap = byProfile.get(summary.profile);
+						if (exportsMap === undefined) {
+							exportsMap = new Map();
+							byProfile.set(summary.profile, exportsMap);
+						}
+						for (const exported of summary.exported_clients) exportsMap.set(exported.export_name, {
+							origin: exported.origin,
+							base_url: exported.base_url ?? null,
+							bindingId: exported.binding_id ?? exported.export_name
+						});
+					}
+					if ((summary.reexported_clients?.length ?? 0) > 0) {
+						let byProfile = reexportedByUnit.get(unit.id);
+						if (byProfile === undefined) {
+							byProfile = new Map();
+							reexportedByUnit.set(unit.id, byProfile);
+						}
+						let reexportMap = byProfile.get(summary.profile);
+						if (reexportMap === undefined) {
+							reexportMap = new Map();
+							byProfile.set(summary.profile, reexportMap);
+						}
+						for (const reexported of summary.reexported_clients) reexportMap.set(reexported.export_name, {
+							source_specifier: reexported.source_specifier,
+							source_name: reexported.source_name
+						});
+					}
+					if ((summary.local_exports?.length ?? 0) > 0) {
+						let byProfile = localExportsByUnit.get(unit.id);
+						if (byProfile === undefined) {
+							byProfile = new Map();
+							localExportsByUnit.set(unit.id, byProfile);
+						}
+						const candidates = new Set(summary.marker_export_candidates);
+						byProfile.set(summary.profile, new Map(summary.local_exports.map((name) => [name, candidates.has(name)])));
+					}
+					if ((summary.wildcard_reexports?.length ?? 0) > 0) {
+						let byProfile = wildcardsByUnit.get(unit.id);
+						if (byProfile === undefined) {
+							byProfile = new Map();
+							wildcardsByUnit.set(unit.id, byProfile);
+						}
+						byProfile.set(summary.profile, summary.wildcard_reexports);
+					}
+				}
+			}
+			const uniqueOriginFor = (profile) => {
+				const origins = originsByProfile.get(profile);
+				return origins !== undefined && origins.size === 1 ? [...origins][0] : null;
+			};
+			const resolveImportedExport = (fromId, profile, specifier, importedName) => {
+				if (specifier === undefined || importedName === undefined) return undefined;
+				const initialTarget = resolveRelativeUnitId(fromId, urlById.get(fromId), specifier, knownIds, idsByUrl);
+				if (initialTarget === undefined) return undefined;
+				const pending = new Map();
+				const schedule = (unitId, name) => {
+					const key = compositeKey([unitId, name]);
+					if (!pending.has(key)) pending.set(key, {
+						unitId,
+						name
+					});
+				};
+				schedule(initialTarget, importedName);
+				let markerUnitId;
+				const bindings = new Map();
+				let unresolved = false;
+				for (const [visitKey, current] of pending) {
+					if (current.name === "*") return { nonClient: true };
+					const exportsMap = exportedByUnit.get(current.unitId)?.get(profile);
+					if (exportsMap !== undefined) {
+						if (exportsMap.has(current.name)) {
+							const exported = exportsMap.get(current.name);
+							bindings.set(compositeKey([current.unitId, exported.bindingId]), {
+								sourceId: current.unitId,
+								origin: exported.origin,
+								base_url: exported.base_url ?? null,
+								matchedClient: true
+							});
+							continue;
+						}
+					}
+					if (markerUnitId === undefined && markersByUnitProfile.get(current.unitId)?.has(profile) === true) markerUnitId = current.unitId;
+					const localExports = localExportsByUnit.get(current.unitId)?.get(profile);
+					const localShadows = localExports?.has(current.name) === true;
+					if (localShadows) {
+						bindings.set(visitKey, {
+							sourceId: current.unitId,
+							origin: null,
+							base_url: null,
+							matchedClient: false,
+							...localExports?.get(current.name) === true && markersByUnitProfile.get(current.unitId)?.has(profile) === true ? { markerCandidate: true } : {}
+						});
+						continue;
+					}
+					const reexportsMap = reexportedByUnit.get(current.unitId)?.get(profile);
+					const forwarded = reexportsMap?.get(current.name);
+					if (forwarded !== undefined) {
+						const nextUnit = resolveRelativeUnitId(current.unitId, urlById.get(current.unitId), forwarded.source_specifier, knownIds, idsByUrl);
+						if (nextUnit !== undefined) {
+							schedule(nextUnit, forwarded.source_name);
+						} else unresolved = true;
+						continue;
+					}
+					if (current.name === "default") continue;
+					const wildcards = wildcardsByUnit.get(current.unitId)?.get(profile) ?? [];
+					for (const wildSpec of wildcards) {
+						const nextUnit = resolveRelativeUnitId(current.unitId, urlById.get(current.unitId), wildSpec, knownIds, idsByUrl);
+						if (nextUnit !== undefined) {
+							schedule(nextUnit, current.name);
+						} else unresolved = true;
+					}
+				}
+				if (unresolved || bindings.size > 1) return { ambiguous: true };
+				if (bindings.size === 1) {
+					const binding = bindings.values().next().value;
+					return binding.matchedClient || binding.markerCandidate === true ? binding : undefined;
+				}
+				return markerUnitId === undefined ? undefined : {
+					sourceId: markerUnitId,
+					origin: null,
+					base_url: null,
+					matchedClient: false
+				};
+			};
+			const stripHttpOrigin = (value) => {
+				const match = /^https?:\/\/[^/?#]+(.*)$/iu.exec(value);
+				if (match === null) return value;
+				return match[1].startsWith("/") ? match[1] : `/${match[1]}`;
+			};
+			const applyOrigin = (value, origin) => origin !== null && value.startsWith("/") && !value.startsWith("//") ? `${origin}${value}` : value;
+			return units.map((unit) => {
+				const endpoints = unit.endpoints.flatMap((endpoint) => {
+					if (endpoint.sdk_profile === undefined || endpoint.binding_evidence === undefined) return endpoint;
+					const profile = endpoint.sdk_profile;
+					const literalFactory = endpoint.binding_evidence.origin_source === "literal-factory";
+					if (literalFactory) return endpoint;
+					const resolvedImport = resolveImportedExport(unit.id, profile, endpoint.binding_evidence.import_specifier, endpoint.binding_evidence.imported_name);
+					if (resolvedImport !== undefined && "nonClient" in resolvedImport) return [];
+					if (resolvedImport?.ambiguous === true) return endpoint;
+					const bundleOrigin = uniqueOriginFor(profile);
+					const resolvedClientImport = resolvedImport !== undefined && resolvedImport.matchedClient ? resolvedImport : undefined;
+					const basePath = /^https?:\/\//iu.test(endpoint.value) ? stripHttpOrigin(endpoint.value) : endpoint.value;
+					const origin = endpoint.binding_evidence.basis === "client-factory-binding" ? null : resolvedClientImport !== undefined ? resolvedClientImport.origin : bundleOrigin;
+					const nextValue = endpoint.binding_evidence.basis === "client-factory-binding" ? endpoint.value : resolvedClientImport !== undefined ? supabaseSdkEndpointUrl(basePath, resolvedClientImport.base_url) : applyOrigin(basePath, origin);
+					const nextOriginSource = endpoint.binding_evidence.basis === "client-factory-binding" ? endpoint.binding_evidence.origin_source : origin !== null ? resolvedClientImport?.origin !== null && resolvedClientImport?.origin !== undefined ? "literal-factory" : "bundle-literal" : "unknown";
+					const nextResolvedSource = resolvedImport?.sourceId ?? endpoint.binding_evidence.resolved_source;
+					if (nextValue === endpoint.value && nextOriginSource === endpoint.binding_evidence.origin_source && nextResolvedSource === endpoint.binding_evidence.resolved_source) return endpoint;
+					return {
+						...endpoint,
+						value: nextValue,
+						binding_evidence: {
+							...endpoint.binding_evidence,
+							...nextResolvedSource === undefined ? {} : { resolved_source: nextResolvedSource },
+							origin_source: nextOriginSource
+						}
+					};
+				});
+				const promotedCalls = [];
+				for (const deferred of unit.deferredCalls) {
+					const resolvedImport = resolveImportedExport(unit.id, deferred.profile, deferred.import_specifier, deferred.imported_name);
+					if (resolvedImport === undefined || "nonClient" in resolvedImport || resolvedImport.ambiguous === true) continue;
+					const isTableChain = deferred.mechanism.endsWith(":from") || deferred.mechanism.includes(":from.");
+					if (isTableChain && !resolvedImport.matchedClient) continue;
+					const resolvedValue = supabaseSdkEndpointUrl(deferred.value, resolvedImport.base_url);
+					const basis = "imported-client-binding";
+					const originSource = resolvedImport.matchedClient && resolvedImport.origin !== null ? "literal-factory" : "unknown";
+					promotedCalls.push({
+						...deferred,
+						resolvedValue,
+						binding_evidence: {
+							state: "inferred",
+							basis,
+							...deferred.receiver === undefined ? {} : { receiver: deferred.receiver },
+							...deferred.import_specifier === undefined ? {} : { import_specifier: deferred.import_specifier },
+							...deferred.imported_name === undefined ? {} : { imported_name: deferred.imported_name },
+							resolved_source: resolvedImport.sourceId,
+							origin_source: originSource
+						}
+					});
+				}
+				return {
+					id: unit.id,
+					endpoints,
+					promotedCalls
+				};
+			});
+		};
+	})))();
+}
+
+export { init_javascriptClientSdkEndpoints, resolveBundleClientSdkFindings };

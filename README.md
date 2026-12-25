@@ -8,6 +8,7 @@
 /plugin marketplace add <大号用户名>/my-plugins
 /plugin install ponytail@my-plugins
 /plugin install agent-skills@my-plugins
+/plugin install rea@my-plugins
 ```
 
 ## 以后加新插件

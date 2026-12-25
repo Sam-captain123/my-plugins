@@ -1,0 +1,38 @@
+import { __esmMin } from "./rolldown-runtime-CMYIdR5l.js";
+import { z } from "zod";
+import { evidenceEffects, init_toolEffects, toolContractMetadata } from "./toolEffects-DgJN0Jho.js";
+import { evidenceResultOf, init_toolOutputSchemaPrimitives } from "./toolOutputSchemaPrimitives-koa-iVTT.js";
+import { apkSignaturePageViewResultSchema, apkSignatureResultSchema, apkSignatureSummaryViewResultSchema, init_apkSignatureQuery, init_apkSignatureReport, init_apkSignatureSummarySchema, inspectApkSignatureInputSchema } from "./apkSignatureSummarySchema-CqkDuNJc.js";
+
+// dist/contracts/apkSignature/apkSignatureToolContracts.js
+var INSPECT_APK_SIGNATURE_CONTRACT, APK_SIGNATURE_TOOL_CONTRACTS;
+function init_apkSignatureToolContracts() {
+	return (init_apkSignatureToolContracts = __esmMin((() => {
+		init_apkSignatureReport();
+		init_apkSignatureQuery();
+		init_apkSignatureSummarySchema();
+		init_toolEffects();
+		init_toolOutputSchemaPrimitives();
+		INSPECT_APK_SIGNATURE_CONTRACT = {
+			name: "inspect_apk_signature",
+			availability: "standalone",
+			cli: true,
+			...toolContractMetadata("inspect_apk_signature", evidenceEffects),
+			kind: "artifact-provider",
+			description: "Inspect declared APK v1/v2/v3/v3.1 signers, certificate fingerprints, digests, SDK ranges, rotation lineage and source stamp without executing Android code. Returns exact file SHA-256; identities include scheme/source ordinal and certificates retain DER digests. Default summary retains complete Evidence; optional view selects signers/digests/lineage by IDs/schemes/fields and pages. Reuse inspect_analysis_view kind apk-signature after removing the source. Matching content digests do not verify signatures or authenticity; lineage trust and v1 entry coverage remain unverified. No device, network or SDK; malformed structures and resource refusals are explicit.",
+			inputSchema: inspectApkSignatureInputSchema,
+			outputSchema: evidenceResultOf(z.union([
+				apkSignatureResultSchema,
+				apkSignatureSummaryViewResultSchema,
+				apkSignaturePageViewResultSchema
+			])),
+			examples: [{
+				title: "Identify who signed an APK and under which schemes",
+				input: { path: "/artifacts/app.apk" }
+			}]
+		};
+		APK_SIGNATURE_TOOL_CONTRACTS = [INSPECT_APK_SIGNATURE_CONTRACT];
+	})))();
+}
+
+export { APK_SIGNATURE_TOOL_CONTRACTS, INSPECT_APK_SIGNATURE_CONTRACT, init_apkSignatureToolContracts };

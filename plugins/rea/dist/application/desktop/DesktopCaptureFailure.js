@@ -1,0 +1,126 @@
+import { toolSetupRemediation } from "../../domain/toolSetupRemediation.js";
+import { AnalysisCleanupLease, AnalysisCleanupLeaseGroup, ArtifactResourceRetryFailure, ArtifactResourceScope, } from "../../resources/index.js";
+import { AnalysisError } from "../../domain/analysisErrorBase.js";
+import { analysisErrorWithCleanupDependencies } from "../../domain/analysisErrorCleanup.js";
+import { ProviderAdapterError, } from "../../domain/providerAdapterError.js";
+import { describeValidationFailure } from "../../domain/validationFailure.js";
+import { DesktopSessionCleanupError, XpropUnavailableError, } from "../../ports/DesktopApplicationSession.js";
+import { DESKTOP_OPERATION, DESKTOP_PROVIDER, desktopOperationFailure, unavailable, } from "./DesktopCaptureRefusals.js";
+const HANDLES_UNCLOSED = "a retained file's handle could not be closed after a retry";
+const CAPTURE_FILE_UNCLOSED = "the unpublished capture file's handle could not be closed after a retry";
+const PROCESS_REMEDIATION = "Check for processes still carrying the listed run token and stop them before capturing again.";
+const closeHandles = async (owner, resource, reason) => owner.close().then(() => [], (cause) => [
+    {
+        reason,
+        leases: cause instanceof ArtifactResourceRetryFailure
+            ? cause.cleanupLeases
+            : [AnalysisCleanupLease.forCloseOwner(owner, resource)],
+    },
+]);
+const closeStoreHandles = (store) => closeHandles(store, store.directory, HANDLES_UNCLOSED);
+export class DesktopCaptureInspectionCleanupContext extends AggregateError {
+    inspectionCleanup;
+    constructor(inspectionCleanup, options) {
+        super(inspectionCleanup.flatMap((snapshot) => snapshot.causes), "Desktop process inspection cleanup facts", options);
+        this.inspectionCleanup = inspectionCleanup;
+        this.name = "DesktopCaptureInspectionCleanupContext";
+    }
+}
+const cleanupError = (unresolved, options) => {
+    const leases = unresolved.flatMap((entry) => entry.leases);
+    const cleanup = {
+        reason: unresolved.map((entry) => entry.reason).join("; "),
+        resources: [
+            ...new Set(leases.flatMap((lease) => lease.cleanupResources ?? [])),
+        ],
+    };
+    const errorOptions = options(cleanup.reason);
+    const inspectionCleanup = [
+        ...new Set(unresolved.flatMap((entry) => entry.inspectionCleanup === undefined ? [] : [entry.inspectionCleanup])),
+    ];
+    const error = new ProviderAdapterError(DESKTOP_PROVIDER.id, DESKTOP_OPERATION, {
+        ...errorOptions,
+        ...(inspectionCleanup.length === 0
+            ? {}
+            : {
+                cause: new DesktopCaptureInspectionCleanupContext(inspectionCleanup, Object.hasOwn(errorOptions, "cause")
+                    ? { cause: errorOptions.cause }
+                    : undefined),
+            }),
+        cleanup,
+    });
+    new AnalysisCleanupLeaseGroup(error, leases);
+    return error;
+};
+const nonEmpty = (items) => items.length > 0;
+export const publishedCaptureCleanup = async (published, store, processes) => {
+    const unresolved = [
+        ...(processes === undefined ? [] : [processes]),
+        ...(await closeStoreHandles(store)),
+    ];
+    if (!nonEmpty(unresolved))
+        return undefined;
+    return cleanupError(unresolved, (reason) => ({
+        userMessage: `The capture was written to ${published}, but cleanup is incomplete: ${reason}.`,
+        remediationAction: processes === undefined
+            ? "Retry the command in a new capture folder; the written capture is complete."
+            : PROCESS_REMEDIATION,
+        diagnostics: { capture_file: published },
+    }));
+};
+export const discardFailedCapture = async (store, captureFile) => {
+    const resources = new ArtifactResourceScope();
+    const removals = [
+        {
+            reason: "the content the failed capture retained could not be removed",
+            attempt: await resources.release({
+                kind: "lease",
+                resource: store.directory,
+                lease: { release: () => store.discard() },
+            }),
+        },
+        {
+            reason: "the unpublished capture file could not be removed",
+            attempt: await resources.release({
+                kind: "lease",
+                resource: captureFile.partial,
+                lease: { release: () => captureFile.discard() },
+            }),
+        },
+    ];
+    return [
+        ...removals.flatMap(({ reason, attempt }) => attempt.kind === "failed" ? [{ reason, leases: [attempt.lease] }] : []),
+        ...(await closeHandles(captureFile, captureFile.partial, CAPTURE_FILE_UNCLOSED)),
+        ...(await closeStoreHandles(store)),
+    ];
+};
+const describe = (cause) => cause instanceof AnalysisError
+    ? (cause.userMessage ?? cause.message)
+    : describeValidationFailure(cause);
+export const failedCaptureError = (cause, discarded) => {
+    const session = cause instanceof DesktopSessionCleanupError ? cause.cleanup : undefined;
+    const unresolved = [
+        ...(session === undefined ? [] : [session]),
+        ...discarded,
+    ];
+    if (!nonEmpty(unresolved))
+        return cause;
+    const primary = cause instanceof DesktopSessionCleanupError ? cause.primary : cause;
+    const failure = cleanupError(unresolved, (reason) => ({
+        cause: primary,
+        ...(primary instanceof AnalysisError ? { cleanupPrimary: primary } : {}),
+        userMessage: `Desktop capture could not complete: ${describe(primary)}; cleanup is incomplete: ${reason}.`,
+        remediationAction: session === undefined
+            ? "Remove the listed paths, then retry the command in a new capture folder."
+            : PROCESS_REMEDIATION,
+        diagnostics: { phase: "desktop_capture" },
+    }));
+    return primary instanceof AnalysisError && primary.cleanupIncomplete
+        ? analysisErrorWithCleanupDependencies(primary, failure, DESKTOP_OPERATION)
+        : failure;
+};
+export const projectFailure = (cause, signal) => {
+    return desktopOperationFailure(cause instanceof XpropUnavailableError
+        ? unavailable("executable_missing", cause.message, toolSetupRemediation("xprop", "Install x11-utils, or set REA_XPROP_COMMAND to an xprop executable."))
+        : cause, signal, DESKTOP_OPERATION, "Desktop capture");
+};
